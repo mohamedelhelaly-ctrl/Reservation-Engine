@@ -44,7 +44,7 @@ CREATE TABLE holds (
     status           TEXT NOT NULL DEFAULT 'active'
                      CHECK (status IN ('active', 'paid', 'expired', 'cancelled')),
     created_at       TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-    expires_at       TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp() + interval '10 minutes',
+    expires_at       TIMESTAMPTZ NOT NULL,   -- no default: set by create_hold from HOLD_DURATION_SECONDS
     idempotency_key  TEXT          -- nullable: header is optional
 );
 
@@ -125,7 +125,7 @@ INSERT INTO units (id) SELECT g FROM generate_series(1, 500) AS g;
 
 ### `holds`
 - `id` is a UUID and doubles as the payment reference the gateway echoes back.
-- `expires_at` defaults to now + 10 minutes using the database clock.
+- `expires_at` has no default. `create_hold` sets it to `clock_timestamp() + make_interval(secs => HOLD_DURATION_SECONDS)`, so the duration is configured in one place (the app setting) and the time comes from the database clock.
 - `one_active_hold_per_unit` is the last line of defence against double holds, even if application code has a bug.
 - `idempotency_key` is optional. The unique index is per buyer and ignores NULLs.
 - A hold whose `expires_at` has passed is expired even if `status` still says `active`; `create_hold` expires it lazily inside its own transaction.
