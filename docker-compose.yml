@@ -1,0 +1,41 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: reservation
+      POSTGRES_PASSWORD: reservation
+      POSTGRES_DB: reservation
+    # Explicit so it is a deliberate number: the API pool (20) must stay below it.
+    command: ["postgres", "-c", "max_connections=200"]
+    ports:
+      - "5433:5432" # host 5433 (5432 is often taken by a local Postgres); for venv runs and tests
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U reservation -d reservation"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://reservation:reservation@db:5432/reservation
+      HOLD_DURATION_SECONDS: "600"
+      DB_POOL_SIZE: "20"
+      DB_MAX_OVERFLOW: "0"
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck:
+      # python one-liner: the slim image has no curl
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  pgdata:
