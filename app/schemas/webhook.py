@@ -18,7 +18,10 @@ class WebhookPayload(BaseModel):
     event_type: str = Field(description="e.g. 'payment.succeeded'")
     payment_id: str = Field(min_length=1, description="Gateway's id for the payment. Unique per payment.")
     hold_id: UUID = Field(description="Our hold id, echoed back by the gateway as the payment reference.")
-    amount: Decimal = Field(gt=0, description="Amount paid, as a decimal string, e.g. '100.00'.")
+    amount: Decimal = Field(
+        gt=0, max_digits=14, decimal_places=2,  # the payments column is NUMERIC(14,2); more would be silently rounded
+        description="Amount paid, as a decimal string, e.g. '100.00'.",
+    )
     currency: str = Field(min_length=3, max_length=3, description="ISO 4217 code, e.g. 'USD'.")
     paid_at: datetime = Field(description="Gateway's timestamp. Stored, never used for decisions.")
 

@@ -18,7 +18,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.database import SessionLocal
 from app.models import Hold, Payment, Unit, WebhookEvent
 from app.schemas.webhook import WebhookPayload
-from app.services import history
+from app.services import history, holds
 from app.services.errors import EventNotProcessable
 
 
@@ -151,7 +151,18 @@ def _jsonb_can_hold(value: Any) -> bool:
 class ProcessResult:
     outcome: str  # also stored in webhook_events.processing_result
 
+# Branches:
+# 1. Hold still active and holding the unit
+#    -> Hold paid, unit sold, payment applied
 
+# 2. Hold already paid (duplicate)
+#    -> Do nothing
+
+# 3. Hold expired, unit still available
+#    -> Honour it: unit sold, payment applied, reason recorded
+
+# 4. Hold expired, unit taken or sold by someone else
+#    -> Payment refund_required, reason recorded
 def process_event(event_id: int) -> ProcessResult:
     """Apply ONE stored webhook event (webhook_events.id) in one transaction, one commit.
 
@@ -159,17 +170,25 @@ def process_event(event_id: int) -> ProcessResult:
     -> decide from the CURRENT state under that lock -> write payment, hold, unit,
     history and the event's processed_at together. Either all of it happens or none.
 
-    Built one branch of the decision table at a time. Branches not built yet raise
-    NotImplementedError instead of guessing, so nothing is ever silently mishandled.
+    Outcomes (also stored in webhook_events.processing_result):
+      applied            hold was active: unit sold, payment applied
+      applied_late       hold had expired but the unit was still free: honoured
+      refund_required    unit taken or sold to someone else, or the hold was already paid
+                         by a different payment: payment recorded with a reason
+      duplicate          this gateway payment is already recorded: nothing changes
+      already_processed  this event was processed before: nothing changes
+      ignored            not a payment.succeeded event: nothing changes
 
-    Raises EventNotProcessable if the event is not a valid payment notification or
-    names a hold that does not exist (the transaction rolls back; the event stays pending).
+    Raises EventNotProcessable if the event does not exist, is a payment that breaks
+    our payload contract, or names a hold that does not exist. The transaction rolls
+    back and the event stays pending, untouched.
 
-    If two runs happen at the same moment: see each branch; in short, the unit row lock
-    serializes everything that touches one unit, exactly as in create_hold.
+    If two runs happen at the same moment: the event row lock serializes runs of the same
+    event, and the unit row lock serializes everything that touches one unit (a late
+    payment, a new buyer, a second payment, the sweeper), exactly as in create_hold.
     """
     with SessionLocal() as session, session.begin():
-        # 1. Lock the event row: nobody else can process this same event meanwhile.
+        # 1. Fetch Payment Event
         event = session.execute(
             select(WebhookEvent.event_type, WebhookEvent.payload, WebhookEvent.processed_at)
             .where(WebhookEvent.id == event_id)
@@ -177,29 +196,36 @@ def process_event(event_id: int) -> ProcessResult:
         ).one_or_none()
         if event is None:
             raise EventNotProcessable(f"no webhook event with id {event_id}")
-        # Idempotency: this event was already applied (by an earlier run, or by another
-        # thread that held the lock before us). Reading processed_at AFTER taking the
-        # lock is what makes it safe: we see what that run committed.
+        
         if event.processed_at is not None:
             return ProcessResult(outcome="already_processed")
-        if event.event_type != "payment.succeeded":
-            raise NotImplementedError("non-payment events are handled in a later branch")
 
-        # 2. Read the payload against our documented contract. Intake stored anything;
-        #    this is where "does it make sense" is decided.
+        
+        # Only payment.succeeded changes anything. Any other event type (payment.failed, garbage that intake filed as 'unparseable'...) is closed as ignored, so it never fails forever.
+        if event.event_type != "payment.succeeded":
+            _mark_processed(session, event_id, "ignored")
+            return ProcessResult(outcome="ignored")
+
+
+
+        # 2. Validate Payment Event Payload. The gateway's payload is not trusted: it could be incorrect
         try:
             data = WebhookPayload.model_validate(event.payload)
         except ValidationError as error:
             raise EventNotProcessable(f"event {event_id} does not match the payload contract") from error
 
-        # 3. Which unit does this hold belong to? A plain read is safe: a hold's unit_id
-        #    never changes. We need it only to know WHICH unit row to lock.
+
+        
+
+        # 3. Find unit ID that belongs to this payment event's hold. If the hold does not exist, the event is not processable
         unit_id = session.execute(select(Hold.unit_id).where(Hold.id == data.hold_id)).scalar_one_or_none()
         if unit_id is None:
             raise EventNotProcessable(f"event {event_id} refers to unknown hold {data.hold_id}")
 
-        # 4. Lock the unit row. From here until the commit, nobody else can hold, expire,
-        #    sell or release this unit. Everything below is read fresh, UNDER this lock.
+
+        
+
+        # 4. Find Unit and Hold rows, locking the unit row so nobody else can change it while we decide.
         unit = session.execute(
             select(Unit.status, Unit.current_hold_id).where(Unit.id == unit_id).with_for_update()
         ).one()
@@ -208,9 +234,7 @@ def process_event(event_id: int) -> ProcessResult:
             .where(Hold.id == data.hold_id)
         ).one()
 
-        # 5. Record that the payment exists (status 'received' = seen, not yet decided).
-        #    gateway_payment_id is UNIQUE: if this payment is already recorded, nothing is
-        #    inserted and no row comes back (duplicate handling is a later branch).
+        # 5. Insert Payment in Database
         payment_id = session.execute(
             pg_insert(Payment)
             .values(
@@ -223,48 +247,107 @@ def process_event(event_id: int) -> ProcessResult:
             .returning(Payment.id)
         ).scalar_one_or_none()
         if payment_id is None:
-            # Branch 2, duplicate: this gateway payment is already recorded. Payment rows
-            # are only ever created inside the transaction that also decides them, so an
-            # existing row means the money already has its outcome. Change nothing but
-            # the event itself (no history: no state changed).
+            # Branch 2, Duplicate: the gateway sent the same payment notification again. The hold and unit are already in the state they should be, so we do nothing but mark the event processed.
             _mark_processed(session, event_id, "duplicate")
             return ProcessResult(outcome="duplicate")
 
-        # 6. Decide. Branch 1 (normal): the hold is alive and the unit is held by it.
-        hold_is_alive = hold.status == "active" and not hold.expired
-        if not (hold_is_alive and unit.status == "held" and unit.current_hold_id == data.hold_id):
-            raise NotImplementedError("this branch of the decision table is built in a later commit")
 
-        reason = "paid while the hold was active"
-        session.execute(
-            update(Payment).where(Payment.id == payment_id).values(status="applied", outcome_reason=reason)
-        )
-        # Guarded UPDATEs (status = 'active'): if the row is not in the state we just read
-        # under the lock, something is badly wrong; fail loudly and roll everything back.
-        if session.execute(
-            update(Hold).where(Hold.id == data.hold_id, Hold.status == "active").values(status="paid")
-        ).rowcount != 1:
-            raise RuntimeError(f"hold {data.hold_id} was not active when its payment was applied")
-        session.execute(
-            update(Unit)
-            .where(Unit.id == unit_id)
-            .values(status="sold", sold_to_buyer_id=hold.buyer_id, current_hold_id=data.hold_id)
-        )
+        # 6. Decide what to do, using the state we just read under the unit lock.
+        #    A hold counts as expired if its status is 'expired' OR it is still 'active' but past expires_at. We never wait for the sweeper to say so.
+        if hold.status == "active":
+            # An active hold must be the one its unit points at. If not, the data is corrupted: stop and change nothing.
+            if not (unit.status == "held" and unit.current_hold_id == data.hold_id):
+                raise RuntimeError(f"active hold {data.hold_id} is not the current hold of unit {unit_id}")
+            if hold.expired:
+                # Table row 3: the payment is late, but nobody else took the unit and the sweeper has not released it yet. Honour it.
+                reason = "paid after the hold expired; the unit was still free"
+                outcome = "applied_late"
+            else:
+                # Table row 1: the normal case. The hold is still alive and holds the unit.
+                reason = "paid while the hold was active"
+                outcome = "applied"
 
-        # 7. History, same transaction. Called as history.record_event so tests can replace it.
+        
+        elif hold.status == "expired":
+            if unit.status == "available":
+                # Table row 3: the payment is late, but the unit was released and nobody took it. Honour it.
+                reason = "paid after the hold expired; the unit was still free"
+                outcome = "applied_late"
+            elif unit.status == "held" and unit.current_hold_id != data.hold_id:
+                # Someone else holds the unit. Check whether their hold has also run out.
+                other = session.execute(
+                    select(Hold.expires_at, (Hold.expires_at <= func.clock_timestamp()).label("expired"))
+                    .where(Hold.id == unit.current_hold_id)
+                ).one()
+                if other.expired:
+                    # Table row 3: their hold ran out too, so it no longer protects the unit. Expire it the same way the sweeper does, then honour this payment.
+                    holds._expire_active_hold(
+                        session, unit_id=unit_id, hold_id=unit.current_hold_id,
+                        expires_at=other.expires_at, detected_by="payment",
+                    )
+                    reason = "paid after the hold expired; the unit was still free"
+                    outcome = "applied_late"
+                else:
+                    # Table row 4: the other buyer's hold is still alive. We never cancel it, so this payment cannot get the unit.
+                    reason = "paid after the hold expired; the unit is held by another buyer"
+                    outcome = "refund_required"
+            elif unit.status == "held":
+                # The unit is held by this same expired hold. Impossible: expiring a hold always frees its unit in the same transaction. The data is corrupted, so stop.
+                raise RuntimeError(f"expired hold {data.hold_id} is still the current hold of unit {unit_id}")
+            else:
+                # Table row 4: the unit was sold to someone else.
+                reason = "paid after the hold expired; the unit was sold to another buyer"
+                outcome = "refund_required"
+        elif hold.status == "paid":
+            # Table row 2 is the SAME payment repeated (step 5 already handled it). This is a DIFFERENT payment for a hold that is already paid, so the buyer paid twice. The money needs an outcome: refund_required.
+            if not (unit.status == "sold" and unit.current_hold_id == data.hold_id):
+                # A paid hold must own a sold unit. If not, the data is corrupted: stop and change nothing.
+                raise RuntimeError(f"paid hold {data.hold_id} is not the sold hold of unit {unit_id}")
+            reason = "the hold was already paid by another payment"
+            outcome = "refund_required"
+        else:
+            # 'cancelled': nothing in the system sets it, so reaching it means corrupted data. Stop and change nothing.
+            raise RuntimeError(f"hold {data.hold_id} has unexpected status {hold.status!r}")
+
+        # 7. Write the history row saying the payment arrived. It is written whatever the decision, in the same transaction (through history.record_event so tests can replace it).
         details = {"gateway_payment_id": data.payment_id, "amount": str(data.amount), "currency": data.currency}
         history.record_event(
             session, unit_id=unit_id, type="payment_received", hold_id=data.hold_id,
             payment_id=payment_id, details=details,
         )
-        history.record_event(
-            session, unit_id=unit_id, type="sale_confirmed", hold_id=data.hold_id,
-            payment_id=payment_id, details={"buyer_id": hold.buyer_id, "reason": reason},
-        )
 
-        # 8. Mark the event done, in the same transaction as everything above.
-        _mark_processed(session, event_id, "applied")
-    return ProcessResult(outcome="applied")
+        if outcome == "refund_required":
+            # 8. We cannot give this buyer the unit. Record the payment as refund_required with the reason. The hold and the unit stay exactly as they are.
+            session.execute(
+                update(Payment).where(Payment.id == payment_id).values(status="refund_required", outcome_reason=reason)
+            )
+            history.record_event(
+                session, unit_id=unit_id, type="payment_refund_required", hold_id=data.hold_id,
+                payment_id=payment_id, details={"reason": reason},
+            )
+        else:
+            # 8. Apply the decision: payment applied, hold paid, unit sold.
+            session.execute(
+                update(Payment).where(Payment.id == payment_id).values(status="applied", outcome_reason=reason)
+            )
+            # The hold must still have the status we read in step 4. If not, something changed behind our back: stop and roll everything back.
+            if session.execute(
+                update(Hold).where(Hold.id == data.hold_id, Hold.status == hold.status).values(status="paid")
+            ).rowcount != 1:
+                raise RuntimeError(f"hold {data.hold_id} changed while its payment was being applied")
+            session.execute(
+                update(Unit)
+                .where(Unit.id == unit_id)
+                .values(status="sold", sold_to_buyer_id=hold.buyer_id, current_hold_id=data.hold_id)
+            )
+            history.record_event(
+                session, unit_id=unit_id, type="sale_confirmed", hold_id=data.hold_id,
+                payment_id=payment_id, details={"buyer_id": hold.buyer_id, "reason": reason},
+            )
+
+        # 9. Mark the event as processed. Everything above commits together when this block ends.
+        _mark_processed(session, event_id, outcome)
+    return ProcessResult(outcome=outcome)
 
 
 def _mark_processed(session, event_id: int, result: str) -> None:
