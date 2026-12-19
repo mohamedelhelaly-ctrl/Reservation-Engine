@@ -6,6 +6,8 @@ Built one branch at a time. Events are created through the real intake
 the same data the running system produces.
 """
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from sqlalchemy import text
@@ -123,3 +125,80 @@ def test_everything_is_applied_or_nothing_is(monkeypatch):
     assert scalar("SELECT status FROM units WHERE id = 1") == "held"
     assert event_types(1) == ["hold_created"]
     assert scalar("SELECT processed_at FROM webhook_events WHERE id = :id", id=event_id) is None
+
+
+# ---------- branch 2: duplicates (no-op) ----------
+
+def snapshot():
+    """Everything a duplicate must leave exactly as it was."""
+    with engine.connect() as conn:
+        return (
+            conn.execute(text("SELECT id, status, current_hold_id, sold_to_buyer_id FROM units ORDER BY id")).all(),
+            conn.execute(text("SELECT id, status FROM holds ORDER BY created_at, id")).all(),
+            conn.execute(text("SELECT id, gateway_payment_id, status, outcome_reason FROM payments ORDER BY id")).all(),
+            conn.execute(text("SELECT id, unit_id, type, payment_id FROM unit_events ORDER BY id")).all(),
+        )
+
+
+def test_processing_the_same_event_twice_changes_nothing_the_second_time():
+    hold = holds.create_hold(1, "buyer-a")
+    event_id = make_event(hold.id)
+    assert payments.process_event(event_id).outcome == "applied"
+    before = snapshot()
+
+    result = payments.process_event(event_id)
+
+    assert result.outcome == "already_processed"
+    assert snapshot() == before
+
+
+def test_a_new_event_about_an_already_recorded_payment_is_a_no_op():
+    # The gateway re-sends the same payment under a NEW event id.
+    hold = holds.create_hold(1, "buyer-a")
+    payments.process_event(make_event(hold.id, event_id="evt-1", payment_id="pay-1"))
+    before = snapshot()
+
+    second_event = make_event(hold.id, event_id="evt-2", payment_id="pay-1")
+    result = payments.process_event(second_event)
+
+    assert result.outcome == "duplicate"
+    assert snapshot() == before  # no second payment, no second history rows, unit still sold once
+    row = one_row("SELECT processed_at, processing_result FROM webhook_events WHERE id = :id", id=second_event)
+    assert (row.processed_at is not None, row.processing_result) == (True, "duplicate")
+
+
+def test_20_threads_processing_one_event_apply_it_exactly_once():
+    hold = holds.create_hold(1, "buyer-a")
+    event_id = make_event(hold.id)
+    barrier = threading.Barrier(20)
+
+    def run(_):
+        barrier.wait()
+        return payments.process_event(event_id).outcome
+
+    with ThreadPoolExecutor(max_workers=20) as pool:
+        outcomes = list(pool.map(run, range(20)))
+
+    assert outcomes.count("applied") == 1
+    assert outcomes.count("already_processed") == 19
+    assert scalar("SELECT count(*) FROM payments") == 1
+    assert event_types(1) == ["hold_created", "payment_received", "sale_confirmed"]
+
+
+def test_two_events_for_one_payment_at_the_same_moment_make_one_payment():
+    hold = holds.create_hold(1, "buyer-a")
+    first = make_event(hold.id, event_id="evt-1", payment_id="pay-1")
+    second = make_event(hold.id, event_id="evt-2", payment_id="pay-1")
+    barrier = threading.Barrier(2)
+
+    def run(event_id):
+        barrier.wait()
+        return payments.process_event(event_id).outcome
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = sorted(pool.map(run, [first, second]))
+
+    assert outcomes == ["applied", "duplicate"]
+    assert scalar("SELECT count(*) FROM payments") == 1
+    assert scalar("SELECT count(*) FROM units WHERE status = 'sold'") == 1
+    assert event_types(1) == ["hold_created", "payment_received", "sale_confirmed"]

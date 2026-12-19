@@ -171,12 +171,17 @@ def process_event(event_id: int) -> ProcessResult:
     with SessionLocal() as session, session.begin():
         # 1. Lock the event row: nobody else can process this same event meanwhile.
         event = session.execute(
-            select(WebhookEvent.event_type, WebhookEvent.payload)
+            select(WebhookEvent.event_type, WebhookEvent.payload, WebhookEvent.processed_at)
             .where(WebhookEvent.id == event_id)
             .with_for_update()
         ).one_or_none()
         if event is None:
             raise EventNotProcessable(f"no webhook event with id {event_id}")
+        # Idempotency: this event was already applied (by an earlier run, or by another
+        # thread that held the lock before us). Reading processed_at AFTER taking the
+        # lock is what makes it safe: we see what that run committed.
+        if event.processed_at is not None:
+            return ProcessResult(outcome="already_processed")
         if event.event_type != "payment.succeeded":
             raise NotImplementedError("non-payment events are handled in a later branch")
 
@@ -218,7 +223,12 @@ def process_event(event_id: int) -> ProcessResult:
             .returning(Payment.id)
         ).scalar_one_or_none()
         if payment_id is None:
-            raise NotImplementedError("duplicate payments are handled in a later branch")
+            # Branch 2, duplicate: this gateway payment is already recorded. Payment rows
+            # are only ever created inside the transaction that also decides them, so an
+            # existing row means the money already has its outcome. Change nothing but
+            # the event itself (no history: no state changed).
+            _mark_processed(session, event_id, "duplicate")
+            return ProcessResult(outcome="duplicate")
 
         # 6. Decide. Branch 1 (normal): the hold is alive and the unit is held by it.
         hold_is_alive = hold.status == "active" and not hold.expired
@@ -253,9 +263,14 @@ def process_event(event_id: int) -> ProcessResult:
         )
 
         # 8. Mark the event done, in the same transaction as everything above.
-        session.execute(
-            update(WebhookEvent)
-            .where(WebhookEvent.id == event_id)
-            .values(processed_at=func.clock_timestamp(), processing_result="applied")
-        )
+        _mark_processed(session, event_id, "applied")
     return ProcessResult(outcome="applied")
+
+
+def _mark_processed(session, event_id: int, result: str) -> None:
+    """Close the event inside the caller's transaction (never commits by itself)."""
+    session.execute(
+        update(WebhookEvent)
+        .where(WebhookEvent.id == event_id)
+        .values(processed_at=func.clock_timestamp(), processing_result=result)
+    )
