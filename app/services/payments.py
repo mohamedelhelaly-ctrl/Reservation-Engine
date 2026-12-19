@@ -1,8 +1,9 @@
 """Payment webhooks.
 
-Stage 1 (this file, so far): INTAKE. Store the raw gateway event in the inbox table and
-commit. Nothing is decided here: no payment rows, no unit changes. Stage 2 (a later step)
-reads the stored events and applies them.
+Stage 1, INTAKE (record_webhook_event): store the raw gateway event in the inbox table and
+commit. Nothing is decided here: no payment rows, no unit changes.
+Stage 2, PROCESSING (process_event): read one stored event and apply it to holds, units
+and payments in one transaction.
 """
 import hashlib
 import json
@@ -10,11 +11,15 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import JSON
+from pydantic import ValidationError
+from sqlalchemy import JSON, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.database import SessionLocal
-from app.models import WebhookEvent
+from app.models import Hold, Payment, Unit, WebhookEvent
+from app.schemas.webhook import WebhookPayload
+from app.services import history
+from app.services.errors import EventNotProcessable
 
 
 @dataclass(frozen=True)
@@ -140,3 +145,117 @@ def _jsonb_can_hold(value: Any) -> bool:
         elif isinstance(item, list):
             stack.extend(item)
     return True
+
+
+@dataclass(frozen=True)
+class ProcessResult:
+    outcome: str  # also stored in webhook_events.processing_result
+
+
+def process_event(event_id: int) -> ProcessResult:
+    """Apply ONE stored webhook event (webhook_events.id) in one transaction, one commit.
+
+    Order: lock the event row -> read which unit the hold belongs to -> lock the UNIT row
+    -> decide from the CURRENT state under that lock -> write payment, hold, unit,
+    history and the event's processed_at together. Either all of it happens or none.
+
+    Built one branch of the decision table at a time. Branches not built yet raise
+    NotImplementedError instead of guessing, so nothing is ever silently mishandled.
+
+    Raises EventNotProcessable if the event is not a valid payment notification or
+    names a hold that does not exist (the transaction rolls back; the event stays pending).
+
+    If two runs happen at the same moment: see each branch; in short, the unit row lock
+    serializes everything that touches one unit, exactly as in create_hold.
+    """
+    with SessionLocal() as session, session.begin():
+        # 1. Lock the event row: nobody else can process this same event meanwhile.
+        event = session.execute(
+            select(WebhookEvent.event_type, WebhookEvent.payload)
+            .where(WebhookEvent.id == event_id)
+            .with_for_update()
+        ).one_or_none()
+        if event is None:
+            raise EventNotProcessable(f"no webhook event with id {event_id}")
+        if event.event_type != "payment.succeeded":
+            raise NotImplementedError("non-payment events are handled in a later branch")
+
+        # 2. Read the payload against our documented contract. Intake stored anything;
+        #    this is where "does it make sense" is decided.
+        try:
+            data = WebhookPayload.model_validate(event.payload)
+        except ValidationError as error:
+            raise EventNotProcessable(f"event {event_id} does not match the payload contract") from error
+
+        # 3. Which unit does this hold belong to? A plain read is safe: a hold's unit_id
+        #    never changes. We need it only to know WHICH unit row to lock.
+        unit_id = session.execute(select(Hold.unit_id).where(Hold.id == data.hold_id)).scalar_one_or_none()
+        if unit_id is None:
+            raise EventNotProcessable(f"event {event_id} refers to unknown hold {data.hold_id}")
+
+        # 4. Lock the unit row. From here until the commit, nobody else can hold, expire,
+        #    sell or release this unit. Everything below is read fresh, UNDER this lock.
+        unit = session.execute(
+            select(Unit.status, Unit.current_hold_id).where(Unit.id == unit_id).with_for_update()
+        ).one()
+        hold = session.execute(
+            select(Hold.status, Hold.buyer_id, (Hold.expires_at <= func.clock_timestamp()).label("expired"))
+            .where(Hold.id == data.hold_id)
+        ).one()
+
+        # 5. Record that the payment exists (status 'received' = seen, not yet decided).
+        #    gateway_payment_id is UNIQUE: if this payment is already recorded, nothing is
+        #    inserted and no row comes back (duplicate handling is a later branch).
+        payment_id = session.execute(
+            pg_insert(Payment)
+            .values(
+                gateway_payment_id=data.payment_id,
+                hold_id=data.hold_id,
+                amount=data.amount,
+                currency=data.currency,
+            )
+            .on_conflict_do_nothing(index_elements=[Payment.gateway_payment_id])
+            .returning(Payment.id)
+        ).scalar_one_or_none()
+        if payment_id is None:
+            raise NotImplementedError("duplicate payments are handled in a later branch")
+
+        # 6. Decide. Branch 1 (normal): the hold is alive and the unit is held by it.
+        hold_is_alive = hold.status == "active" and not hold.expired
+        if not (hold_is_alive and unit.status == "held" and unit.current_hold_id == data.hold_id):
+            raise NotImplementedError("this branch of the decision table is built in a later commit")
+
+        reason = "paid while the hold was active"
+        session.execute(
+            update(Payment).where(Payment.id == payment_id).values(status="applied", outcome_reason=reason)
+        )
+        # Guarded UPDATEs (status = 'active'): if the row is not in the state we just read
+        # under the lock, something is badly wrong; fail loudly and roll everything back.
+        if session.execute(
+            update(Hold).where(Hold.id == data.hold_id, Hold.status == "active").values(status="paid")
+        ).rowcount != 1:
+            raise RuntimeError(f"hold {data.hold_id} was not active when its payment was applied")
+        session.execute(
+            update(Unit)
+            .where(Unit.id == unit_id)
+            .values(status="sold", sold_to_buyer_id=hold.buyer_id, current_hold_id=data.hold_id)
+        )
+
+        # 7. History, same transaction. Called as history.record_event so tests can replace it.
+        details = {"gateway_payment_id": data.payment_id, "amount": str(data.amount), "currency": data.currency}
+        history.record_event(
+            session, unit_id=unit_id, type="payment_received", hold_id=data.hold_id,
+            payment_id=payment_id, details=details,
+        )
+        history.record_event(
+            session, unit_id=unit_id, type="sale_confirmed", hold_id=data.hold_id,
+            payment_id=payment_id, details={"buyer_id": hold.buyer_id, "reason": reason},
+        )
+
+        # 8. Mark the event done, in the same transaction as everything above.
+        session.execute(
+            update(WebhookEvent)
+            .where(WebhookEvent.id == event_id)
+            .values(processed_at=func.clock_timestamp(), processing_result="applied")
+        )
+    return ProcessResult(outcome="applied")
