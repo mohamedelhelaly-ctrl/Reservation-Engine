@@ -1,0 +1,161 @@
+{
+  "summary": {
+    "buyers": 5000,
+    "units": 500,
+    "max_tries": 3,
+    "timings_s": {
+      "wave1_seconds": 67.39,
+      "wave2_buyers": 1000,
+      "holds_phase_seconds": 113.6,
+      "until_last_webhook_seconds": 117.08
+    },
+    "hold_requests_total": 16647,
+    "hold_requests_per_second": 146.5,
+    "status_counts": {
+      "201": 1018,
+      "409": 15622,
+      "connect_error": 7
+    },
+    "latency_all": {
+      "count": 16647,
+      "p50_ms": 18682.8,
+      "p95_ms": 25285.8,
+      "p99_ms": 45866.2,
+      "max_ms": 60577.9
+    },
+    "latency_by_status": {
+      "201": {
+        "count": 1018,
+        "p50_ms": 16419.8,
+        "p95_ms": 27880.6,
+        "p99_ms": 47401.1,
+        "max_ms": 56228.8
+      },
+      "409": {
+        "count": 15622,
+        "p50_ms": 18686.6,
+        "p95_ms": 25268.9,
+        "p99_ms": 45651.1,
+        "max_ms": 60577.9
+      },
+      "connect_error": {
+        "count": 7,
+        "p50_ms": 10038.7,
+        "p95_ms": 12167.7,
+        "p99_ms": 12167.7,
+        "max_ms": 12167.7
+      }
+    },
+    "buyer_outcomes": {
+      "wave1": {
+        "won": 1006,
+        "sold_out": 3988,
+        "error": 6
+      },
+      "wave2": {
+        "won": 12,
+        "sold_out": 987,
+        "error": 1
+      }
+    },
+    "holds_won": 1018,
+    "seconds_until_first_hold_won": 4.14,
+    "seconds_until_last_hold_won": 109.83,
+    "winner_behaviour": {
+      "never_pays": 47,
+      "pays_late": 47,
+      "pays_on_time": 826,
+      "pays_on_time_webhook_sent_twice": 98
+    },
+    "webhook_sends_total": 1069,
+    "webhook_status_counts": {
+      "200": 1069
+    },
+    "webhook_latency": {
+      "count": 1069,
+      "p50_ms": 15845.5,
+      "p95_ms": 33615.6,
+      "p99_ms": 46167.1,
+      "max_ms": 54583.4
+    },
+    "webhooks_gateway_gave_up_on": 0,
+    "generator_loop_lag_ms": {
+      "p50": 1.2,
+      "p99": 4316.9,
+      "max": 6025.8
+    }
+  },
+  "inbox": {
+    "seconds_to_apply_everything": 1.53,
+    "events_still_pending": 0
+  },
+  "resources": {
+    "db_connections_peak": 21,
+    "api_cpu_percent_peak": 188.85,
+    "api_memory_mb_peak": 203.1
+  },
+  "check": {
+    "database": {
+      "holds_in_db": 1018,
+      "units_held": 0,
+      "units_sold": 500,
+      "units_that_ever_had_a_hold": 500,
+      "hold_created_events": 1018,
+      "payments": 971,
+      "payments_applied": 500,
+      "payments_refund_required": 471,
+      "sale_confirmed_events": 500,
+      "webhook_events": 1002,
+      "webhook_events_pending": 0,
+      "webhook_events_with_errors": 0
+    },
+    "violations": {
+      "units_with_two_active_holds": 0,
+      "hold_started_before_the_previous_hold_on_the_unit_ended": 0,
+      "units_with_two_applied_payments": 0,
+      "units_with_two_sale_confirmed_events": 0,
+      "holds_created_after_the_unit_was_sold": 0,
+      "sold_units_not_matching_their_paid_hold_and_buyer": 0,
+      "sold_units_without_exactly_one_applied_payment": 0,
+      "held_units_more_than_total": 0,
+      "payments_without_outcome_or_reason": 0,
+      "delivered_notifications_missing_from_the_inbox": 0,
+      "delivered_payments_without_a_payment_row": 0,
+      "webhook_events_not_processed": 0,
+      "webhook_events_that_failed": 0,
+      "applied_payments_differ_from_units_sold": 0
+    },
+    "payments_by_outcome": [
+      {
+        "status": "refund_required",
+        "reason": "paid after the hold expired; the unit is held by another buyer",
+        "count": 426
+      },
+      {
+        "status": "applied",
+        "reason": "paid after the hold expired; the unit was still free",
+        "count": 308
+      },
+      {
+        "status": "applied",
+        "reason": "paid while the hold was active",
+        "count": 192
+      },
+      {
+        "status": "refund_required",
+        "reason": "paid after the hold expired; the unit was sold to another buyer",
+        "count": 45
+      }
+    ],
+    "inbox_lag_received_to_processed": {
+      "p50_s": 0.97,
+      "p95_s": 2.36,
+      "p99_s": 3.03,
+      "max_s": 3.04
+    },
+    "problems": [],
+    "notes": [
+      "7 buyer(s) ended with an error/timeout; the database may hold a hold the buyer never saw"
+    ]
+  }
+}

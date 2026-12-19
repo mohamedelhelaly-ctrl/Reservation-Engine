@@ -1,0 +1,78 @@
+{
+  "summary": {
+    "buyers": 5000,
+    "units": 500,
+    "max_tries": 3,
+    "duration_s": 56.03,
+    "requests_total": 13453,
+    "requests_per_second": 240.1,
+    "status_counts": {
+      "201": 1247,
+      "409": 12194,
+      "connect_error": 12
+    },
+    "latency_all": {
+      "count": 13453,
+      "p50_ms": 16619.3,
+      "p95_ms": 24978.4,
+      "p99_ms": 32314.2,
+      "max_ms": 50336.7
+    },
+    "latency_by_status": {
+      "201": {
+        "count": 1247,
+        "p50_ms": 15921.3,
+        "p95_ms": 25551.5,
+        "p99_ms": 42671.0,
+        "max_ms": 50336.7
+      },
+      "409": {
+        "count": 12194,
+        "p50_ms": 16635.3,
+        "p95_ms": 24975.4,
+        "p99_ms": 29411.4,
+        "max_ms": 49677.8
+      },
+      "connect_error": {
+        "count": 12,
+        "p50_ms": 6969.3,
+        "p95_ms": 10372.8,
+        "p99_ms": 10400.2,
+        "max_ms": 10400.2
+      }
+    },
+    "buyer_outcomes": {
+      "won": 1247,
+      "sold_out": 3741,
+      "error": 12
+    },
+    "holds_won": 1247,
+    "seconds_until_last_hold_won": 56.01,
+    "seconds_until_first_hold_won": 3.9,
+    "generator_loop_lag_ms": {
+      "p50": 39.1,
+      "p99": 5594.5,
+      "max": 6883.9
+    }
+  },
+  "resources": {
+    "db_connections_peak": 21,
+    "api_cpu_percent_peak": 190.15,
+    "api_memory_mb_peak": 200.9
+  },
+  "check": {
+    "database": {
+      "holds_in_db": 1247,
+      "units_held": 500,
+      "units_sold": 0,
+      "units_that_ever_had_a_hold": 500,
+      "units_with_two_active_holds": 0,
+      "holds_that_started_before_the_previous_hold_on_the_unit_ended": 0,
+      "hold_created_events": 1247
+    },
+    "problems": [],
+    "notes": [
+      "12 buyer(s) ended with an error/timeout; the database may hold a hold the buyer never saw"
+    ]
+  }
+}

@@ -1,0 +1,11 @@
+# Used ONLY for load-test runs, layered on top of docker-compose.yml:
+#
+#   docker compose -f docker-compose.yml -f loadtest/docker-compose.loadtest.yml up -d --force-recreate api
+#
+# The only change is the hold lifetime: 20 s instead of 10 minutes, so that holds expire
+# (and late payments happen) within the minute the test runs. Nothing else is different:
+# same image, same code, same pool size, same database.
+services:
+  api:
+    environment:
+      HOLD_DURATION_SECONDS: "20"
