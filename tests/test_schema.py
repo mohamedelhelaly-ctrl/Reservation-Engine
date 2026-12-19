@@ -4,33 +4,16 @@ They prove two things:
   1. the migration and the models agree, and the seed is there;
   2. the DATABASE rejects rule violations by itself, without any app code.
 
-Needs the Compose database: `docker compose up -d db`.
+Needs the Compose database: `docker compose up -d db`. Runs on the `_test` database
+(created and migrated by tests/conftest.py).
 """
-from pathlib import Path
-
 import psycopg.errors
 import pytest
 from alembic import command
-from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from app.database import engine
-
-ALEMBIC_INI = Path(__file__).resolve().parent.parent / "alembic.ini"
-
-
-def alembic_config() -> Config:
-    config = Config(str(ALEMBIC_INI))
-    # Absolute path, so the tests work from any working directory.
-    config.set_main_option("script_location", str(ALEMBIC_INI.parent / "alembic"))
-    return config
-
-
-@pytest.fixture(scope="session", autouse=True)
-def migrated_database():
-    # Idempotent: does nothing if the database is already at head.
-    command.upgrade(alembic_config(), "head")
 
 
 @pytest.fixture
@@ -62,9 +45,9 @@ def violated_constraint(error: IntegrityError) -> str:
 
 # ---------- migration and seed ----------
 
-def test_models_and_migration_have_not_drifted():
+def test_models_and_migration_have_not_drifted(alembic_config):
     # Raises CommandError if the models differ from what the migrations build.
-    command.check(alembic_config())
+    command.check(alembic_config)
 
 
 def test_seed_has_500_available_units(conn):
