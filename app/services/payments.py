@@ -7,6 +7,7 @@ and payments in one transaction.
 """
 import hashlib
 import json
+import logging
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -15,11 +16,14 @@ from pydantic import ValidationError
 from sqlalchemy import JSON, func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
+from app.config import settings
 from app.database import SessionLocal
 from app.models import Hold, Payment, Unit, WebhookEvent
 from app.schemas.webhook import WebhookPayload
 from app.services import history, holds
 from app.services.errors import EventNotProcessable
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -163,7 +167,7 @@ class ProcessResult:
 
 # 4. Hold expired, unit taken or sold by someone else
 #    -> Payment refund_required, reason recorded
-def process_event(event_id: int) -> ProcessResult:
+def process_event(event_id: int, *, skip_locked: bool = False) -> ProcessResult:
     """Apply ONE stored webhook event (webhook_events.id) in one transaction, one commit.
 
     Order: lock the event row -> read which unit the hold belongs to -> lock the UNIT row
@@ -178,6 +182,11 @@ def process_event(event_id: int) -> ProcessResult:
       duplicate          this gateway payment is already recorded: nothing changes
       already_processed  this event was processed before: nothing changes
       ignored            not a payment.succeeded event: nothing changes
+      skipped            only with skip_locked=True: another worker has this event locked
+
+    skip_locked=True is for the background workers: instead of waiting for an event that
+    another worker is processing, return "skipped" at once and move on. (It also returns
+    "skipped" for an id that does not exist; workers only pass ids they just read.)
 
     Raises EventNotProcessable if the event does not exist, is a payment that breaks
     our payload contract, or names a hold that does not exist. The transaction rolls
@@ -192,9 +201,11 @@ def process_event(event_id: int) -> ProcessResult:
         event = session.execute(
             select(WebhookEvent.event_type, WebhookEvent.payload, WebhookEvent.processed_at)
             .where(WebhookEvent.id == event_id)
-            .with_for_update()
+            .with_for_update(skip_locked=skip_locked)
         ).one_or_none()
         if event is None:
+            if skip_locked:
+                return ProcessResult(outcome="skipped")  # locked by another worker: not our turn
             raise EventNotProcessable(f"no webhook event with id {event_id}")
         
         if event.processed_at is not None:
@@ -357,3 +368,99 @@ def _mark_processed(session, event_id: int, result: str) -> None:
         .where(WebhookEvent.id == event_id)
         .values(processed_at=func.clock_timestamp(), processing_result=result)
     )
+
+
+@dataclass(frozen=True)
+class InboxPass:
+    processed: int  # events this pass applied (any outcome: applied, refund_required, duplicate, ignored...)
+    failed: int  # events that raised; each got an attempt and a last_error recorded
+    skipped: int  # events not ours to do: another worker has them locked, or already finished them
+
+
+def record_event_failure(event_id: int, error: Exception) -> int | None:
+    """Remember that processing this event failed: attempts + 1 and the error text.
+
+    One UPDATE in its OWN transaction, on purpose: the transaction that failed has rolled
+    back, and it would have taken any bookkeeping with it. Returns the new attempt count,
+    or None if the event was processed in the meantime (then there is nothing to record).
+
+    If two workers record a failure for the same event at the same moment, the row lock
+    makes the second UPDATE wait for the first, so both attempts are counted.
+    """
+    # Keep the text storable: cut it, drop NUL, replace characters that cannot be encoded.
+    message = f"{type(error).__name__}: {error}".replace("\x00", "")[:1000]
+    message = message.encode("utf-8", "replace").decode("utf-8")
+
+    with SessionLocal() as session, session.begin():
+        attempts = session.execute(
+            update(WebhookEvent)
+            .where(WebhookEvent.id == event_id, WebhookEvent.processed_at.is_(None))
+            .values(attempts=WebhookEvent.attempts + 1, last_error=message)
+            .returning(WebhookEvent.attempts)
+        ).scalar_one_or_none()
+
+    if attempts is not None and attempts >= settings.inbox_max_attempts:
+        logger.error(
+            "webhook event %s failed %d times, giving up (it stays in the inbox, pending, with last_error): %s",
+            event_id, attempts, message,
+        )
+    elif attempts is not None:
+        logger.warning("webhook event %s failed (attempt %d of %d): %s", event_id, attempts, settings.inbox_max_attempts, message)
+    return attempts
+
+
+def process_pending_events(limit: int | None = None) -> InboxPass:
+    """One pass of the inbox worker: apply up to `limit` pending events, oldest first.
+
+    1. Read the ids to work on (a plain read, no locks). An event with too many failed
+       attempts is not picked any more: it stays in the table, pending, with last_error.
+    2. Process each in its OWN transaction (process_event). If one raises, record the
+       failure and go on with the next, so one bad event never blocks the queue.
+       If recording the failure itself fails (the database is gone), that error is raised:
+       nothing is swallowed.
+
+    If two workers (or a worker and the startup drain) run this at the same moment: they
+    may pick the same ids, but process_event(skip_locked=True) makes the second one skip
+    an event the first is processing, and an event already finished is not applied again.
+    A skipped event is simply picked up by the next pass if it is still pending.
+    """
+    limit = settings.inbox_batch_size if limit is None else limit
+    candidates = (
+        select(WebhookEvent.id)
+        .where(WebhookEvent.processed_at.is_(None), WebhookEvent.attempts < settings.inbox_max_attempts)
+        .order_by(WebhookEvent.received_at, WebhookEvent.id)
+        .limit(limit)
+    )
+    with SessionLocal() as session:
+        event_ids = list(session.execute(candidates).scalars())
+
+    processed = failed = skipped = 0
+    for event_id in event_ids:
+        try:
+            result = process_event(event_id, skip_locked=True)
+        except Exception as error:  # noqa: BLE001 - any failure is recorded on the event, never hidden
+            record_event_failure(event_id, error)
+            failed += 1
+            continue
+        if result.outcome in ("skipped", "already_processed"):
+            skipped += 1
+        else:
+            processed += 1
+    return InboxPass(processed=processed, failed=failed, skipped=skipped)
+
+
+def drain_inbox() -> int:
+    """Apply every pending event before the app starts serving. Returns how many were applied.
+
+    Repeats process_pending_events until a pass has nothing left to do. It always ends:
+    each pass either finishes events or adds an attempt to the failing ones (and those stop
+    being picked after inbox_max_attempts); a pass that did neither stops the loop.
+    """
+    total = 0
+    while True:
+        result = process_pending_events(settings.inbox_batch_size)
+        total += result.processed
+        if result.processed == 0 and result.failed == 0:
+            break
+    logger.info("inbox drained: %d event(s) applied", total)
+    return total
