@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app.config import settings
-from app.routers import health, units
+from app.routers import health, units, webhooks
 from app.workers.sweeper import Sweeper
 
 
@@ -30,6 +30,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Launch Day Reservation Engine", lifespan=lifespan)
     app.include_router(health.router)
     app.include_router(units.router)
+    app.include_router(webhooks.router)
     return app
 
 
