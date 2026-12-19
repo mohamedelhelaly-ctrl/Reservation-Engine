@@ -1,3 +1,4 @@
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from uuid import UUID
@@ -10,6 +11,8 @@ from app.database import SessionLocal
 from app.models import Hold, Unit
 from app.services import history
 from app.services.errors import IdempotencyKeyReused, UnitNotFound, UnitUnavailable
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -62,6 +65,30 @@ def get_unit_status(unit_id: int) -> UnitStatus:
     if row.status == "held":
         return UnitStatus(id=row.id, status="held", hold_expires_at=row.expires_at)
     return UnitStatus(id=row.id, status=row.status, hold_expires_at=None)
+
+
+def _expire_active_hold(
+    session, *, unit_id: int, hold_id: UUID, expires_at: datetime, detected_by: str
+) -> None:
+    """Mark one active hold 'expired' and record why. Shared by create_hold (lazy expiry)
+    and the sweeper, so both expire a hold in exactly the same way.
+
+    The caller must already hold the unit row lock and must change the unit row itself.
+    """
+    rows_changed = session.execute(
+        update(Hold).where(Hold.id == hold_id, Hold.status == "active").values(status="expired")
+    ).rowcount
+    if rows_changed != 1:
+        # A 'held' unit must point at an ACTIVE hold. Anything else is corrupted state:
+        # fail loudly instead of silently repairing it.
+        raise RuntimeError(f"unit {unit_id} is held by hold {hold_id}, which is not active")
+    history.record_event(
+        session,
+        unit_id=unit_id,
+        type="hold_expired",
+        hold_id=hold_id,
+        details={"expires_at": expires_at.isoformat(), "detected_by": detected_by},
+    )
 
 
 @dataclass(frozen=True)
@@ -171,21 +198,12 @@ def create_hold(unit_id: int, buyer_id: str, idempotency_key: str | None = None)
 
             # Expire it. This must happen BEFORE the new hold is inserted, otherwise the
             # one_active_hold_per_unit index would reject the insert.
-            rows_changed = session.execute(
-                update(Hold)
-                .where(Hold.id == unit.current_hold_id, Hold.status == "active")
-                .values(status="expired")
-            ).rowcount
-            if rows_changed != 1:
-                # A 'held' unit must point at an ACTIVE hold. Anything else is corrupted
-                # state: fail loudly instead of silently repairing it.
-                raise RuntimeError(f"unit {unit_id} is held by hold {unit.current_hold_id}, which is not active")
-            history.record_event(
+            _expire_active_hold(
                 session,
                 unit_id=unit_id,
-                type="hold_expired",
                 hold_id=unit.current_hold_id,
-                details={"expires_at": old_hold.expires_at.isoformat(), "detected_by": "create_hold"},
+                expires_at=old_hold.expires_at,
+                detected_by="create_hold",
             )
 
         # 3. Insert the hold. expires_at = database clock now + the configured duration
@@ -229,3 +247,88 @@ def create_hold(unit_id: int, buyer_id: str, idempotency_key: str | None = None)
     return CreatedHold(
         id=hold.id, unit_id=unit_id, buyer_id=buyer_id, status=hold.status, expires_at=hold.expires_at
     )
+
+
+def release_stale_hold(unit_id: int) -> bool:
+    """Sweeper step for ONE unit: if its hold has run out, expire it and free the unit.
+    Returns True if it released the unit, False if there was nothing to do.
+
+    Cleanup only: create_hold and the status endpoint already treat an expired hold as
+    available, so nothing depends on this having run.
+
+    One transaction, one commit. Same lock order as every writer: UNIT row first.
+    SKIP LOCKED: if someone else (a buyer, a payment, another sweeper) holds the unit
+    lock right now, we do not wait. They are already working on this unit; the next
+    sweeper pass looks again.
+
+    If it runs at the same moment as other work on this unit:
+      * a buyer's create_hold: whoever gets the lock first expires the hold. If the buyer
+        is first, the sweeper then sees a live hold and returns False; if the sweeper is
+        first, the buyer then sees an available unit. Either way the hold is expired
+        exactly once and the buyer is never wrongly refused.
+      * another sweeper: one gets the lock and expires; the other skips, or later finds
+        nothing left to do.
+    """
+    with SessionLocal() as session, session.begin():
+        unit = session.execute(
+            select(Unit.status, Unit.current_hold_id)
+            .where(Unit.id == unit_id)
+            .with_for_update(skip_locked=True)
+        ).one_or_none()
+        if unit is None:
+            return False  # locked by someone else right now (or no such unit): not our turn
+
+        # Re-check under the lock, with fresh statements: whatever made this unit a
+        # candidate may have changed since the sweeper looked.
+        if unit.status != "held":
+            return False
+        hold = session.execute(
+            select(Hold.expires_at, (Hold.expires_at <= func.clock_timestamp()).label("expired"))
+            .where(Hold.id == unit.current_hold_id)
+        ).one()
+        if not hold.expired:
+            return False
+
+        _expire_active_hold(
+            session,
+            unit_id=unit_id,
+            hold_id=unit.current_hold_id,
+            expires_at=hold.expires_at,
+            detected_by="sweeper",
+        )
+        session.execute(
+            update(Unit).where(Unit.id == unit_id).values(status="available", current_hold_id=None)
+        )
+        return True
+
+
+def expire_stale_holds(limit: int = 100) -> int:
+    """One sweeper pass: release up to `limit` units whose hold has run out, oldest first.
+    Returns how many were released.
+
+    Finding candidates is a plain read with no locks (it uses the holds_active_expiry
+    index). Each unit is then released in its OWN short transaction by
+    release_stale_hold, which re-checks everything under the lock. So one slow or broken
+    unit never holds up the others, and a crash mid-pass leaves every unit either
+    untouched or fully released.
+    """
+    candidates = (
+        select(Hold.unit_id)
+        # Join to units that really are 'held' by this hold, so an inconsistent row can
+        # never fill the batch and starve the healthy ones.
+        .join(Unit, Unit.current_hold_id == Hold.id)
+        .where(Unit.status == "held", Hold.status == "active", Hold.expires_at <= func.clock_timestamp())
+        .order_by(Hold.expires_at)
+        .limit(limit)
+    )
+    with SessionLocal() as session:
+        unit_ids = list(session.execute(candidates).scalars())
+
+    released = 0
+    for unit_id in unit_ids:
+        try:
+            if release_stale_hold(unit_id):
+                released += 1
+        except Exception:  # noqa: BLE001 - one bad unit must not stop the pass; it is logged, not hidden
+            logger.exception("sweeper could not release the stale hold of unit %s", unit_id)
+    return released
