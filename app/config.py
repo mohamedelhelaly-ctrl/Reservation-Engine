@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +19,13 @@ class Settings(BaseSettings):
     # overflow=0 makes the ceiling exact and predictable.
     db_pool_size: int = 20
     db_max_overflow: int = 0
+
+    # Sweeper: background cleanup of expired holds. Correctness never depends on it
+    # (create_hold and the status endpoint expire lazily), so a longer interval only means
+    # the stored state lags a little behind.
+    sweeper_enabled: bool = True
+    sweeper_interval_seconds: float = Field(default=30.0, gt=0)
+    sweeper_batch_size: int = Field(default=100, ge=1)  # units released per pass
 
 
 settings = Settings()
