@@ -1,11 +1,14 @@
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from uuid import UUID
 
-from sqlalchemy import func, select
+from sqlalchemy import DateTime, func, insert, select, update
 
+from app.config import settings
 from app.database import SessionLocal
 from app.models import Hold, Unit
-from app.services.errors import UnitNotFound
+from app.services import history
+from app.services.errors import UnitNotFound, UnitUnavailable
 
 
 @dataclass(frozen=True)
@@ -58,3 +61,79 @@ def get_unit_status(unit_id: int) -> UnitStatus:
     if row.status == "held":
         return UnitStatus(id=row.id, status="held", hold_expires_at=row.expires_at)
     return UnitStatus(id=row.id, status=row.status, hold_expires_at=None)
+
+
+@dataclass(frozen=True)
+class CreatedHold:
+    id: UUID
+    unit_id: int
+    buyer_id: str
+    status: str  # always 'active' for a new hold
+    expires_at: datetime
+
+
+def create_hold(unit_id: int, buyer_id: str) -> CreatedHold:
+    """Reserve one unit for one buyer for HOLD_DURATION_SECONDS.
+
+    One transaction, one commit: lock the unit row, check it, insert the hold, mark the
+    unit held, write the history row. Either all of it happens or none of it.
+
+    Raises UnitNotFound (no such unit) or UnitUnavailable (held or sold).
+
+    If two requests run this at the same moment:
+      * same unit: both reach the SELECT ... FOR UPDATE. Postgres gives the row lock to
+        one; the other WAITS right there. The winner finishes and commits, which
+        releases the lock. The waiting request then re-reads the row, sees 'held' and
+        raises UnitUnavailable. Exactly one hold is created.
+      * different units: different rows, no waiting, fully parallel.
+    If this lock were ever wrong, the unique index one_active_hold_per_unit would still
+    reject the second hold. IntegrityError is deliberately NOT caught: seeing one would
+    mean a bug in this function, and it should be loud.
+    """
+    # `with SessionLocal() as session, session.begin()`: commits when the block ends
+    # normally, rolls back if anything inside raises, then closes the session.
+    # This is the ONLY commit of the operation.
+    with SessionLocal() as session, session.begin():
+
+        # 1. Lock the unit row BEFORE checking it. FOR UPDATE makes every other
+        #    transaction that wants this row wait until we commit or roll back.
+        #    Checking first and locking later would let two buyers both see 'available'.
+        status = session.execute(
+            select(Unit.status).where(Unit.id == unit_id).with_for_update()
+        ).scalar_one_or_none()
+        if status is None:
+            raise UnitNotFound(unit_id)
+        if status != "available":
+            raise UnitUnavailable(unit_id)
+
+        # 2. Insert the hold. expires_at = database clock now + the configured duration
+        #    (never the app clock, never a hardcoded 10 minutes).
+        hold = session.execute(
+            insert(Hold)
+            .values(
+                unit_id=unit_id,
+                buyer_id=buyer_id,
+                expires_at=func.clock_timestamp(type_=DateTime(timezone=True))
+                + timedelta(seconds=settings.hold_duration_seconds),
+            )
+            .returning(Hold.id, Hold.status, Hold.expires_at)
+        ).one()
+
+        # 3. Mark the unit as held by this hold.
+        session.execute(
+            update(Unit).where(Unit.id == unit_id).values(status="held", current_hold_id=hold.id)
+        )
+        
+        # 4. History, in the same transaction as the change it describes.
+        #    (Called as history.record_event so tests can replace it.)
+        history.record_event(
+            session,
+            unit_id=unit_id,
+            type="hold_created",
+            hold_id=hold.id,
+            details={"buyer_id": buyer_id, "expires_at": hold.expires_at.isoformat()},
+        )
+
+    return CreatedHold(
+        id=hold.id, unit_id=unit_id, buyer_id=buyer_id, status=hold.status, expires_at=hold.expires_at
+    )
