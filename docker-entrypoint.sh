@@ -1,6 +1,6 @@
 #!/bin/sh
 # Startup order (CLAUDE.md): migrations -> drain inbox -> serve HTTP -> workers.
-# Step 1 only has the "serve HTTP" part; the rest is added in later steps.
+# So far: migrations -> serve HTTP. Inbox drain and workers are added in later steps.
 set -e
 
 # Belt and braces: Compose already waits for the db healthcheck, but this also
@@ -23,7 +23,10 @@ print("database never became reachable", file=sys.stderr)
 sys.exit(1)
 PY
 
-# Step 2 adds here: alembic upgrade head
+# Migrations run BEFORE the app accepts traffic. `upgrade head` is idempotent: when the
+# database is already current it does nothing, so restarts are safe. With `set -e`, a failed
+# migration stops the container here instead of serving against a wrong schema.
+alembic upgrade head
 
 # exec replaces the shell, so uvicorn is PID 1 and receives SIGTERM directly
 # (clean shutdown on `docker compose stop`).

@@ -11,6 +11,9 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app ./app
+# Needed to run `alembic upgrade head` at startup.
+COPY alembic.ini .
+COPY alembic ./alembic
 COPY docker-entrypoint.sh .
 RUN chmod +x docker-entrypoint.sh \
     && useradd --system --no-create-home appuser
