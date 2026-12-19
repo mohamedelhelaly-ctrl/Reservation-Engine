@@ -1,6 +1,8 @@
 #!/bin/sh
 # Startup order (CLAUDE.md): migrations -> drain inbox -> serve HTTP -> workers.
-# So far: migrations -> serve HTTP. Inbox drain and workers are added in later steps.
+# This script does the first step (migrations), then starts uvicorn. The drain and the
+# workers are in the app's startup (app/main.py lifespan): uvicorn opens the port only
+# after the drain has finished, so no request is served before the inbox is applied.
 set -e
 
 # Belt and braces: Compose already waits for the db healthcheck, but this also
