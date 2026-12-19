@@ -8,3 +8,7 @@ class UnitNotFound(Exception):
 
 class UnitUnavailable(Exception):
     """The unit cannot be held right now (it is held or sold)."""
+
+
+class IdempotencyKeyReused(Exception):
+    """This buyer already used this Idempotency-Key for a different unit."""

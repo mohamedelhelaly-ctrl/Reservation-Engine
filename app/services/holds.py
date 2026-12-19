@@ -3,12 +3,13 @@ from datetime import datetime, timedelta
 from uuid import UUID
 
 from sqlalchemy import DateTime, func, insert, select, update
+from sqlalchemy.exc import IntegrityError
 
 from app.config import settings
 from app.database import SessionLocal
 from app.models import Hold, Unit
 from app.services import history
-from app.services.errors import UnitNotFound, UnitUnavailable
+from app.services.errors import IdempotencyKeyReused, UnitNotFound, UnitUnavailable
 
 
 @dataclass(frozen=True)
@@ -68,19 +69,28 @@ class CreatedHold:
     id: UUID
     unit_id: int
     buyer_id: str
-    status: str  # always 'active' for a new hold
+    status: str  # 'active' for a new hold; a replay shows the hold's current status
     expires_at: datetime
+    # True when this is the ORIGINAL hold returned again because the Idempotency-Key matched.
+    replayed: bool = False
 
 
-def create_hold(unit_id: int, buyer_id: str) -> CreatedHold:
+def create_hold(unit_id: int, buyer_id: str, idempotency_key: str | None = None) -> CreatedHold:
     """Reserve one unit for one buyer for HOLD_DURATION_SECONDS.
 
     One transaction, one commit: lock the unit row, check it (expiring a stale hold if
     there is one), insert the hold, mark the unit held, write the history rows. Either
     all of it happens or none of it.
 
-    Raises UnitNotFound (no such unit) or UnitUnavailable (sold, or held by a hold
-    that has not expired yet).
+    Raises UnitNotFound (no such unit), UnitUnavailable (sold, or held by a hold that
+    has not expired yet) or IdempotencyKeyReused (see below).
+
+    Idempotency (optional): with an idempotency_key, a repeat of the same request by the
+    same buyer for the same unit returns the ORIGINAL hold (replayed=True) instead of
+    failing or creating a second one. The key is scoped per buyer. The same key for a
+    DIFFERENT unit raises IdempotencyKeyReused. Only successful holds are remembered: a
+    refused attempt stores nothing, so retrying it simply runs again. Without a key
+    nothing is deduplicated.
 
     Lazy expiry: a unit stored as 'held' whose hold is past expires_at is available.
     This function notices that itself, marks the old hold 'expired' and writes a
@@ -92,6 +102,12 @@ def create_hold(unit_id: int, buyer_id: str) -> CreatedHold:
     (this function, payment processing, the sweeper) from racing on a hold row.
 
     If two requests run this at the same moment:
+      * same buyer, same key, same unit (a double submit): the unit lock serializes them.
+        The first creates the hold. The second waits, then (the idempotency lookup is
+        deliberately AFTER the lock) finds that committed hold and returns it.
+      * same buyer, same key, two DIFFERENT units: different locks, so both lookups find
+        nothing and both try to insert. The unique index holds_idempotency lets one in
+        and rejects the other, which is turned into IdempotencyKeyReused.
       * same unit: both reach the SELECT ... FOR UPDATE. Postgres gives the row lock to
         one; the other WAITS right there. The winner finishes (including expiring a
         stale hold, if any) and commits, which releases the lock. The waiting request
@@ -115,6 +131,28 @@ def create_hold(unit_id: int, buyer_id: str) -> CreatedHold:
         ).one_or_none()
         if unit is None:
             raise UnitNotFound(unit_id)
+
+        # 1b. Idempotency replay. Must come AFTER the lock (a duplicate request waits for
+        #     the first one to commit, then sees its hold) and BEFORE the availability
+        #     checks (the unit is by now held by the very hold we are about to return).
+        if idempotency_key is not None:
+            original = session.execute(
+                select(Hold.id, Hold.unit_id, Hold.buyer_id, Hold.status, Hold.expires_at).where(
+                    Hold.buyer_id == buyer_id, Hold.idempotency_key == idempotency_key
+                )
+            ).one_or_none()
+            if original is not None:
+                if original.unit_id != unit_id:
+                    raise IdempotencyKeyReused(idempotency_key)
+                return CreatedHold(
+                    id=original.id,
+                    unit_id=original.unit_id,
+                    buyer_id=original.buyer_id,
+                    status=original.status,
+                    expires_at=original.expires_at,
+                    replayed=True,
+                )
+
         if unit.status == "sold":
             raise UnitUnavailable(unit_id)  # a sold unit is never released
 
@@ -152,16 +190,25 @@ def create_hold(unit_id: int, buyer_id: str) -> CreatedHold:
 
         # 3. Insert the hold. expires_at = database clock now + the configured duration
         #    (never the app clock, never a hardcoded 10 minutes).
-        hold = session.execute(
-            insert(Hold)
-            .values(
-                unit_id=unit_id,
-                buyer_id=buyer_id,
-                expires_at=func.clock_timestamp(type_=DateTime(timezone=True))
-                + timedelta(seconds=settings.hold_duration_seconds),
-            )
-            .returning(Hold.id, Hold.status, Hold.expires_at)
-        ).one()
+        try:
+            hold = session.execute(
+                insert(Hold)
+                .values(
+                    unit_id=unit_id,
+                    buyer_id=buyer_id,
+                    idempotency_key=idempotency_key,
+                    expires_at=func.clock_timestamp(type_=DateTime(timezone=True))
+                    + timedelta(seconds=settings.hold_duration_seconds),
+                )
+                .returning(Hold.id, Hold.status, Hold.expires_at)
+            ).one()
+        except IntegrityError as error:
+            # The ONE expected database rejection: the same buyer+key reached two
+            # different units at the same instant (see the docstring). Anything else,
+            # e.g. one_active_hold_per_unit, would mean a bug and stays loud.
+            if error.orig.diag.constraint_name == "holds_idempotency":
+                raise IdempotencyKeyReused(idempotency_key) from error
+            raise
 
         # 4. Mark the unit as held by this hold (one UPDATE, whether it was available or
         #    just taken over from an expired hold).
