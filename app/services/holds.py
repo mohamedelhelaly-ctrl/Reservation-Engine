@@ -75,16 +75,28 @@ class CreatedHold:
 def create_hold(unit_id: int, buyer_id: str) -> CreatedHold:
     """Reserve one unit for one buyer for HOLD_DURATION_SECONDS.
 
-    One transaction, one commit: lock the unit row, check it, insert the hold, mark the
-    unit held, write the history row. Either all of it happens or none of it.
+    One transaction, one commit: lock the unit row, check it (expiring a stale hold if
+    there is one), insert the hold, mark the unit held, write the history rows. Either
+    all of it happens or none of it.
 
-    Raises UnitNotFound (no such unit) or UnitUnavailable (held or sold).
+    Raises UnitNotFound (no such unit) or UnitUnavailable (sold, or held by a hold
+    that has not expired yet).
+
+    Lazy expiry: a unit stored as 'held' whose hold is past expires_at is available.
+    This function notices that itself, marks the old hold 'expired' and writes a
+    hold_expired event, all inside this same transaction, so correctness never depends
+    on the sweeper having run.
+
+    Lock-order rule for the whole codebase: every writer takes the UNIT row lock first,
+    and hold rows are only modified while holding it. That is what stops two writers
+    (this function, payment processing, the sweeper) from racing on a hold row.
 
     If two requests run this at the same moment:
       * same unit: both reach the SELECT ... FOR UPDATE. Postgres gives the row lock to
-        one; the other WAITS right there. The winner finishes and commits, which
-        releases the lock. The waiting request then re-reads the row, sees 'held' and
-        raises UnitUnavailable. Exactly one hold is created.
+        one; the other WAITS right there. The winner finishes (including expiring a
+        stale hold, if any) and commits, which releases the lock. The waiting request
+        then re-reads the row, sees 'held' with a fresh hold and raises UnitUnavailable.
+        Exactly one hold is created and a stale hold is expired exactly once.
       * different units: different rows, no waiting, fully parallel.
     If this lock were ever wrong, the unique index one_active_hold_per_unit would still
     reject the second hold. IntegrityError is deliberately NOT caught: seeing one would
@@ -98,15 +110,47 @@ def create_hold(unit_id: int, buyer_id: str) -> CreatedHold:
         # 1. Lock the unit row BEFORE checking it. FOR UPDATE makes every other
         #    transaction that wants this row wait until we commit or roll back.
         #    Checking first and locking later would let two buyers both see 'available'.
-        status = session.execute(
-            select(Unit.status).where(Unit.id == unit_id).with_for_update()
-        ).scalar_one_or_none()
-        if status is None:
+        unit = session.execute(
+            select(Unit.status, Unit.current_hold_id).where(Unit.id == unit_id).with_for_update()
+        ).one_or_none()
+        if unit is None:
             raise UnitNotFound(unit_id)
-        if status != "available":
-            raise UnitUnavailable(unit_id)
+        if unit.status == "sold":
+            raise UnitUnavailable(unit_id)  # a sold unit is never released
 
-        # 2. Insert the hold. expires_at = database clock now + the configured duration
+        # 2. Lazy expiry. The unit says 'held': is that hold still alive?
+        #    Deliberately a SEPARATE statement from the lock above (not a join): it runs
+        #    after the lock is ours, so it sees everything the previous lock holder
+        #    committed. The expiry comparison happens once, inside Postgres, against the
+        #    database clock.
+        if unit.status == "held":
+            old_hold = session.execute(
+                select(Hold.expires_at, (Hold.expires_at <= func.clock_timestamp()).label("expired"))
+                .where(Hold.id == unit.current_hold_id)
+            ).one()
+            if not old_hold.expired:
+                raise UnitUnavailable(unit_id)  # someone else's hold is still running
+
+            # Expire it. This must happen BEFORE the new hold is inserted, otherwise the
+            # one_active_hold_per_unit index would reject the insert.
+            rows_changed = session.execute(
+                update(Hold)
+                .where(Hold.id == unit.current_hold_id, Hold.status == "active")
+                .values(status="expired")
+            ).rowcount
+            if rows_changed != 1:
+                # A 'held' unit must point at an ACTIVE hold. Anything else is corrupted
+                # state: fail loudly instead of silently repairing it.
+                raise RuntimeError(f"unit {unit_id} is held by hold {unit.current_hold_id}, which is not active")
+            history.record_event(
+                session,
+                unit_id=unit_id,
+                type="hold_expired",
+                hold_id=unit.current_hold_id,
+                details={"expires_at": old_hold.expires_at.isoformat(), "detected_by": "create_hold"},
+            )
+
+        # 3. Insert the hold. expires_at = database clock now + the configured duration
         #    (never the app clock, never a hardcoded 10 minutes).
         hold = session.execute(
             insert(Hold)
@@ -119,12 +163,13 @@ def create_hold(unit_id: int, buyer_id: str) -> CreatedHold:
             .returning(Hold.id, Hold.status, Hold.expires_at)
         ).one()
 
-        # 3. Mark the unit as held by this hold.
+        # 4. Mark the unit as held by this hold (one UPDATE, whether it was available or
+        #    just taken over from an expired hold).
         session.execute(
             update(Unit).where(Unit.id == unit_id).values(status="held", current_hold_id=hold.id)
         )
         
-        # 4. History, in the same transaction as the change it describes.
+        # 5. History, in the same transaction as the change it describes.
         #    (Called as history.record_event so tests can replace it.)
         history.record_event(
             session,
