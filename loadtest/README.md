@@ -33,6 +33,9 @@ Other runs:
 python loadtest/launch_day.py --stampede-only                       # only the holds, no payments
 python loadtest/launch_day.py --buyers 300 --units 50 --wave2 100   # a small rehearsal (about 30 s)
 python loadtest/launch_day.py --help                                # every option
+
+# The crash test: SIGKILL the api container three times during the run (see "Crash under load")
+python loadtest/launch_day.py --kill-at 20,55,95 --webhook-tries 8 --retries 6
 ```
 
 Exit code **0** means no rule was violated, **1** means at least one was (the problems are
@@ -67,17 +70,21 @@ checks and connection sampling).
 - Every notification the gateway saw accepted (HTTP 200) is in the inbox, and every accepted payment has a payment row.
 - Nothing is left pending in the inbox and no event failed.
 - Holds match `hold_created` history rows.
+- With `--retries`: no retried request created a second hold for the same buyer and unit.
+- After the run, with no traffic for 5 s (`--quiet-seconds`), nothing that records money or sales changes: payments, webhook events, payment and sale history, sold units and paid holds. (Holds and units that merely expire are left out: the sweeper may still tidy those, which is not re-applying a payment.)
 
 I tampered with the data on purpose to prove these checks can fail: a payment without a
 reason, a hold overlapping another on the same unit, a missing history row and an
 unprocessed webhook were all reported. (A fourth try, turning a refund into a second sale,
 did nothing because that small run had no refunds, so that check is **not** shown to
-fail.)
+fail.) The quiet-period check was shown to fail the same way: a changed payment, an event
+marked unprocessed and an added sale row were each detected.
 
 ## Assumptions (the brief does not say; these are ours)
 
 - **Buyers:** pick units at random, retry on 409, give up after 3 tries. A timeout or 5xx on a hold request ends that buyer's attempt (no blind retry: a retry after a timeout could hold a second unit).
-- **Gateway:** the mix of behaviours in the table above; webhooks retried up to 5 times with growing pauses.
+- **Buyers in the crash test (`--retries N`):** every hold request carries an `Idempotency-Key` (one per buyer and unit), and after a failure the buyer cannot interpret (refused or cut connection, timeout, 5xx) it asks again, up to N times. This is safe because the same key returns the original hold. Without it a single kill would end thousands of buyers at once (my first attempt did exactly that and was discarded).
+- **Gateway:** the mix of behaviours in the table above; webhooks retried with growing pauses, 5 times by default and 8 in the crash test (`--webhook-tries`), about 28 s in total.
 - **Hold lifetime 20 s for the test** (`loadtest/docker-compose.loadtest.yml`), so expiry and late payments happen within one run. This is the only difference from the normal stack.
 - **Where it runs:** generator, Docker and Postgres on the same laptop.
 
@@ -125,6 +132,68 @@ Stampede only (no payments), same 5,000 buyers (`results/launch_day_stampede_202
 no 5xx, no rule violated. Earlier runs of the same scenario gave 230 to 240 requests per second
 (two runs only, so I cannot say how much the figure varies).
 
+## Crash under load: killing the API container
+
+`--kill-at 20,55,95` sends `SIGKILL` to the API container (`docker kill`: no shutdown code
+runs, like a crashed process) at those seconds after wave 1 starts, while 5,000 buyers and the
+gateway keep going. Each time the script first waits (up to 10 s) until at least one webhook is
+stored but not yet applied, so the kill lands with work in the inbox. Then it brings the
+container back and records what it saw. The database is never stopped.
+
+Docker's restart policy did **not** bring the container back after `docker kill` (the script
+waits 3 s, then runs `docker start` on the same container, so the 20 s hold setting stays).
+
+### What happened (`results/launch_day_full_with_kills_20261219T231400Z.json`, one run)
+
+| | Kill 1 | Kill 2 | Kill 3 |
+|---|---:|---:|---:|
+| Planned / actual second | 20 / 27.6 | 55 / 56.1 | 95 / 95.1 |
+| Down for | 5.1 s | 5.2 s | 4.8 s |
+| Events stored but not applied at the kill | 14 | 1 | 3 |
+| Events applied by the startup drain (container log) | 7 | 1 | 3 |
+| Events stored **before the kill** still pending at the first healthy answer | **0** | **0** | **0** |
+| Hold requests / webhook sends that failed while down | 3,932 / 440 | 3,330 / 354 | 0 / 9 |
+| Open DB sessions at the kill / at the first healthy answer | 21 / 3 | 21 / 3 | 21 / 3 |
+
+Kill 1 came late because the first webhooks only reach the intake after about 16 s under this load.
+For kills 2 and 3 the events pending at the kill equal the events the startup drain applied. For
+kill 1 the drain applied 7 of the 14: I believe the old worker applied the other 7 in the few
+milliseconds between my look at the database and the kill, but I did not verify that.
+
+| Final state, after the third restart | |
+|---|---|
+| Buyers | 5,000 + 1,000 in wave 2; **0 buyers ended in error** (7,441 cut-off and 405 refused hold requests were all retried) |
+| Retried requests answered as a replay (HTTP 200) | 5: the first request had committed and only the answer was lost; none created a second hold |
+| Holds | 1,408 granted, 1,408 `hold_created` rows |
+| Units | **499 sold**, 0 held, 1 left available (I did not look into why that one was not sold) |
+| Payments | 1,344: 499 applied, 845 `refund_required`, every one with a reason |
+| Inbox | 1,383 events, 0 pending, 0 failed; 0 notifications the gateway gave up on |
+| Quiet period (5 s, no traffic) | payments, events, sales and paid holds unchanged |
+| Rule check | **no problems** (exit code 0); all 15 violation counters are 0 |
+
+So after three crashes mid-launch: no unit was sold or held twice, and every notification the
+gateway saw accepted is in the inbox with a payment row and an outcome. Nothing was applied twice.
+
+### What this does not show
+
+- **A kill in the middle of one event's transaction.** At each kill 1 to 14 events were waiting,
+  but I cannot tell whether one was halfway through its transaction at that moment. That exact case is
+  covered by the deterministic crash tests (`tests/test_crash_recovery.py`), which kill at five
+  chosen points inside `process_event`. This run covers the realistic mix; those tests cover the worst moment.
+- **The orphaned-session case.** If the dead process's database session is still blocked on a lock
+  when the app restarts, the startup drain skips that event (it uses `SKIP LOCKED`) and the inbox
+  worker applies it about 2 s later. That did not happen here: nothing stored before a kill was
+  pending at the first healthy answer, and the open-session count dropped from 21 to 3, so the dead
+  process's sessions were gone by then. It is a single observation at three moments, not a proof it
+  cannot happen.
+- **How often.** Three kills in one run on one laptop show that the failure cases did not occur, not
+  how likely they are.
+- **Why 845 payments were refunded.** Mostly the same overload effect as in the main run, plus the
+  outages: webhooks were accepted only after their 20 s hold had expired and another buyer held the
+  unit. Each is recorded as `refund_required` with a reason. I did not measure how many were caused
+  by the kills themselves.
+- The slowness found in the main run is unchanged (median hold request about 14 s).
+
 ## How to read the numbers
 
 - **The rules held; the speed did not.** Nothing was sold twice and no payment was lost
@@ -164,4 +233,5 @@ no 5xx, no rule violated. Earlier runs of the same scenario gave 230 to 240 requ
 - One run per scenario, so run-to-run variation is unknown.
 - The gateway is simulated by the same process that creates the load.
 - Only `payment.succeeded` events are sent (no failures, no out-of-order events).
-- Crash recovery under load is covered by the crash tests and a manual container kill (see `tests/test_crash_recovery.py`), not by this script.
+- Only the API container is killed. The database is never stopped (a single Postgres is a known single point of failure), and the whole machine is never killed.
+- The crash test kills exactly three times, at chosen moments, once the inbox has work; it does not search for the worst moment (that is what `tests/test_crash_recovery.py` does).

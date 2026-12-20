@@ -1,0 +1,290 @@
+{
+  "summary": {
+    "buyers": 5000,
+    "units": 500,
+    "max_tries": 3,
+    "timings_s": {
+      "wave1_seconds": 85.5,
+      "wave2_buyers": 1000,
+      "holds_phase_seconds": 120.71,
+      "until_last_webhook_seconds": 132.56
+    },
+    "hold_requests_total": 24355,
+    "hold_requests_per_second": 201.8,
+    "status_counts": {
+      "200": 5,
+      "201": 1403,
+      "409": 15101,
+      "connect_error": 405,
+      "transport_error": 7441
+    },
+    "latency_all": {
+      "count": 24355,
+      "p50_ms": 14415.9,
+      "p95_ms": 22488.6,
+      "p99_ms": 28135.9,
+      "max_ms": 76546.0
+    },
+    "latency_by_status": {
+      "200": {
+        "count": 5,
+        "p50_ms": 12267.4,
+        "p95_ms": 12520.5,
+        "p99_ms": 12520.5,
+        "max_ms": 12520.5
+      },
+      "201": {
+        "count": 1403,
+        "p50_ms": 14152.5,
+        "p95_ms": 19084.3,
+        "p99_ms": 34283.6,
+        "max_ms": 53955.1
+      },
+      "409": {
+        "count": 15101,
+        "p50_ms": 16651.9,
+        "p95_ms": 23041.8,
+        "p99_ms": 29621.3,
+        "max_ms": 76546.0
+      },
+      "connect_error": {
+        "count": 405,
+        "p50_ms": 3018.0,
+        "p95_ms": 25504.6,
+        "p99_ms": 46500.8,
+        "max_ms": 52476.6
+      },
+      "transport_error": {
+        "count": 7441,
+        "p50_ms": 9214.5,
+        "p95_ms": 17867.9,
+        "p99_ms": 22450.4,
+        "max_ms": 61682.3
+      }
+    },
+    "buyer_outcomes": {
+      "wave1": {
+        "won": 1390,
+        "sold_out": 3610,
+        "error": 0
+      },
+      "wave2": {
+        "won": 18,
+        "sold_out": 982,
+        "error": 0
+      }
+    },
+    "holds_won": 1408,
+    "seconds_until_first_hold_won": 4.37,
+    "seconds_until_last_hold_won": 112.51,
+    "winner_behaviour": {
+      "never_pays": 64,
+      "pays_late": 74,
+      "pays_on_time": 1129,
+      "pays_on_time_webhook_sent_twice": 141
+    },
+    "webhook_sends_total": 2329,
+    "webhook_status_counts": {
+      "200": 1485,
+      "connect_error": 261,
+      "transport_error": 583
+    },
+    "webhook_latency": {
+      "count": 1485,
+      "p50_ms": 14899.7,
+      "p95_ms": 17667.3,
+      "p99_ms": 19149.0,
+      "max_ms": 44784.4
+    },
+    "webhooks_gateway_gave_up_on": 0,
+    "webhook_max_tries": 8,
+    "kills": [
+      {
+        "planned_at_s": 20.0,
+        "state_at_kill": {
+          "events_pending_stored_before_the_kill": null,
+          "events_pending": 14,
+          "events_processed": 1,
+          "payments_applied": 1,
+          "payments_refund_required": 0,
+          "open_db_sessions": 21
+        },
+        "killed_at_s": 27.56,
+        "restarted_by": "this script (docker start)",
+        "healthy_again": true,
+        "state_at_first_healthy": {
+          "events_pending_stored_before_the_kill": 0,
+          "events_pending": 0,
+          "events_processed": 15,
+          "payments_applied": 12,
+          "payments_refund_required": 3,
+          "open_db_sessions": 3
+        },
+        "downtime_s": 5.14,
+        "healthy_at_s": 32.69,
+        "events_applied_by_startup_drain": 7,
+        "hold_requests_failed_in_window": 3932,
+        "webhook_sends_failed_in_window": 440
+      },
+      {
+        "planned_at_s": 55.0,
+        "state_at_kill": {
+          "events_pending_stored_before_the_kill": null,
+          "events_pending": 1,
+          "events_processed": 503,
+          "payments_applied": 71,
+          "payments_refund_required": 432,
+          "open_db_sessions": 21
+        },
+        "killed_at_s": 56.13,
+        "restarted_by": "this script (docker start)",
+        "healthy_again": true,
+        "state_at_first_healthy": {
+          "events_pending_stored_before_the_kill": 0,
+          "events_pending": 0,
+          "events_processed": 504,
+          "payments_applied": 72,
+          "payments_refund_required": 432,
+          "open_db_sessions": 3
+        },
+        "downtime_s": 5.19,
+        "healthy_at_s": 61.32,
+        "events_applied_by_startup_drain": 1,
+        "hold_requests_failed_in_window": 3330,
+        "webhook_sends_failed_in_window": 354
+      },
+      {
+        "planned_at_s": 95.0,
+        "state_at_kill": {
+          "events_pending_stored_before_the_kill": null,
+          "events_pending": 3,
+          "events_processed": 1359,
+          "payments_applied": 477,
+          "payments_refund_required": 844,
+          "open_db_sessions": 21
+        },
+        "killed_at_s": 95.06,
+        "restarted_by": "this script (docker start)",
+        "healthy_again": true,
+        "state_at_first_healthy": {
+          "events_pending_stored_before_the_kill": 0,
+          "events_pending": 0,
+          "events_processed": 1362,
+          "payments_applied": 479,
+          "payments_refund_required": 844,
+          "open_db_sessions": 3
+        },
+        "downtime_s": 4.83,
+        "healthy_at_s": 99.9,
+        "events_applied_by_startup_drain": 3,
+        "hold_requests_failed_in_window": 0,
+        "webhook_sends_failed_in_window": 9
+      }
+    ],
+    "kills_planned_but_not_carried_out": [],
+    "generator_loop_lag_ms": {
+      "p50": 1.2,
+      "p99": 3375.6,
+      "max": 5876.6
+    }
+  },
+  "inbox": {
+    "seconds_to_apply_everything": 1.53,
+    "events_still_pending": 0
+  },
+  "quiet_period": {
+    "seconds": 5.0,
+    "unchanged": true,
+    "before": {
+      "payments": [
+        1344,
+        "8e21e2053411c317ce1925f500d62b27"
+      ],
+      "webhook_events": [
+        1383,
+        "f480448d937a527943b365ea321efaba"
+      ],
+      "payment_and_sale_history": [
+        2688,
+        "9c84074026a440e8211766ee559ea81c"
+      ],
+      "sold_units": [
+        499,
+        "54d2b56d53cccaa56a29f287993d614a"
+      ],
+      "paid_holds": [
+        499,
+        "748df2e92a1cd31e0579df23a561ebaa"
+      ]
+    },
+    "after": "same"
+  },
+  "resources": {
+    "db_connections_peak": 21,
+    "api_cpu_percent_peak": 174.32,
+    "api_memory_mb_peak": 190.6
+  },
+  "check": {
+    "database": {
+      "holds_in_db": 1408,
+      "units_held": 0,
+      "units_sold": 499,
+      "units_that_ever_had_a_hold": 500,
+      "hold_created_events": 1408,
+      "payments": 1344,
+      "payments_applied": 499,
+      "payments_refund_required": 845,
+      "sale_confirmed_events": 499,
+      "webhook_events": 1383,
+      "webhook_events_pending": 0,
+      "webhook_events_with_errors": 0
+    },
+    "violations": {
+      "units_with_two_active_holds": 0,
+      "hold_started_before_the_previous_hold_on_the_unit_ended": 0,
+      "units_with_two_applied_payments": 0,
+      "units_with_two_sale_confirmed_events": 0,
+      "holds_created_after_the_unit_was_sold": 0,
+      "sold_units_not_matching_their_paid_hold_and_buyer": 0,
+      "sold_units_without_exactly_one_applied_payment": 0,
+      "held_units_more_than_total": 0,
+      "retried_requests_that_created_a_second_hold": 0,
+      "payments_without_outcome_or_reason": 0,
+      "delivered_notifications_missing_from_the_inbox": 0,
+      "delivered_payments_without_a_payment_row": 0,
+      "webhook_events_not_processed": 0,
+      "webhook_events_that_failed": 0,
+      "applied_payments_differ_from_units_sold": 0
+    },
+    "payments_by_outcome": [
+      {
+        "status": "refund_required",
+        "reason": "paid after the hold expired; the unit is held by another buyer",
+        "count": 815
+      },
+      {
+        "status": "applied",
+        "reason": "paid while the hold was active",
+        "count": 391
+      },
+      {
+        "status": "applied",
+        "reason": "paid after the hold expired; the unit was still free",
+        "count": 108
+      },
+      {
+        "status": "refund_required",
+        "reason": "paid after the hold expired; the unit was sold to another buyer",
+        "count": 30
+      }
+    ],
+    "inbox_lag_received_to_processed": {
+      "p50_s": 1.66,
+      "p95_s": 4.06,
+      "p99_s": 4.48,
+      "max_s": 5.73
+    },
+    "problems": [],
+    "notes": []
+  }
+}

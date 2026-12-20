@@ -24,7 +24,9 @@ What it does:
 
 The brief does not say how buyers or the gateway behave, so this is our assumption (it goes in
 the README). A timeout or a 5xx on a HOLD request ends that buyer's attempt (no blind retry: a
-retry after a timeout could hold a second unit for a buyer who already got one).
+retry after a timeout could hold a second unit for a buyer who already got one) unless you pass
+--retries N: then every hold request carries an Idempotency-Key and the buyer asks again after a
+failure it cannot interpret, which is safe because the same key returns the original hold.
 
 Exit code 0 = no rule was violated; 1 = at least one was (the problems are printed).
 Only the standard library plus httpx and psycopg, which are already project dependencies.
@@ -33,6 +35,7 @@ import argparse
 import asyncio
 import json
 import random
+import re
 import resource
 import statistics
 import subprocess
@@ -177,6 +180,7 @@ class WebhookSend:
     """One POST of a payment notification to our intake endpoint."""
     status: str  # "200", "5xx", "other", "timeout", "connect_error"
     seconds: float
+    since_start: float  # seconds after wave 1 was released, when the answer (or failure) arrived
 
 
 @dataclass
@@ -191,6 +195,11 @@ class Scenario:
     accepted_payment_ids: set[str] = field(default_factory=set)
     gateway_gave_up: int = 0  # notifications that never got a 200, even after retries
     payer_tasks: list[asyncio.Task] = field(default_factory=list)
+    started_at: float = 0.0  # perf_counter() when wave 1 was released
+    webhook_tries: int = 5  # how long the gateway keeps retrying one notification
+    kills: list[dict] = field(default_factory=list)  # one record per docker kill (see --kill-at)
+    kill_in_progress: bool = False
+    kills_not_carried_out: list[float] = field(default_factory=list)
 
 
 def classify(response: httpx.Response) -> str:
@@ -216,18 +225,21 @@ def pick_behaviour(rng: random.Random) -> str:
     return "pays_late"  # the webhook arrives after the hold expired
 
 
-async def send_webhook(client: httpx.AsyncClient, base_url: str, body: dict, out: Scenario, max_tries: int = 5) -> bool:
+async def send_webhook(client: httpx.AsyncClient, base_url: str, body: dict, out: Scenario) -> bool:
     """Deliver one notification like a real gateway: retry with a growing pause until the intake says 200."""
-    for attempt in range(1, max_tries + 1):
+    for attempt in range(1, out.webhook_tries + 1):
         began = time.perf_counter()
         try:
             response = await client.post(f"{base_url}/webhooks/payments", content=json.dumps(body))
             status = classify(response)
         except httpx.TimeoutException:
             status = "timeout"
-        except httpx.TransportError:
+        except httpx.ConnectError:
             status = "connect_error"
-        out.webhook_sends.append(WebhookSend(status, time.perf_counter() - began))
+        except httpx.TransportError:
+            status = "transport_error"
+        now = time.perf_counter()
+        out.webhook_sends.append(WebhookSend(status, now - began, now - out.started_at))
         if status == "200":
             out.accepted_event_ids.add(body["event_id"])
             out.accepted_payment_ids.add(body["payment_id"])
@@ -276,18 +288,33 @@ async def buyer_task(
     await start.wait()  # every buyer is created first and released at the same instant
     candidates = rng.sample(range(1, args.units + 1), k=min(args.tries, args.units))  # distinct units, in the order tried
     for attempt, unit_id in enumerate(candidates, start=1):
-        began = time.perf_counter()
-        try:
-            response = await client.post(f"{args.base_url}/units/{unit_id}/holds", json={"buyer_id": f"buyer-{buyer}"})
-            status = classify(response)
-        except httpx.TimeoutException:
-            response, status = None, "timeout"
-        except httpx.TransportError:
-            response, status = None, "connect_error"
-        done = time.perf_counter()
-        out.requests.append(Result(wave, buyer, attempt, status, done - began, done - t0[0]))
+        retried = 0
+        # With --retries the client sends an Idempotency-Key (one per buyer and unit), so asking again after a failure
+        # whose outcome it cannot know (cut connection, timeout, 5xx) can never create a second hold: the server
+        # returns the original one (HTTP 200) if the first request had already succeeded.
+        headers = {"Idempotency-Key": f"b{buyer}-u{unit_id}"} if args.retries else {}
+        while True:
+            began = time.perf_counter()
+            try:
+                response = await client.post(
+                    f"{args.base_url}/units/{unit_id}/holds", json={"buyer_id": f"buyer-{buyer}"}, headers=headers
+                )
+                status = classify(response)
+            except httpx.TimeoutException:
+                response, status = None, "timeout"
+            except httpx.ConnectError:
+                response, status = None, "connect_error"  # the connection was refused: the request never ran
+            except httpx.TransportError:
+                response, status = None, "transport_error"  # cut off mid-request: we cannot know if it ran
+            done = time.perf_counter()
+            out.requests.append(Result(wave, buyer, attempt, status, done - began, done - t0[0]))
+            if status in ("connect_error", "transport_error", "timeout", "5xx") and retried < args.retries:
+                retried += 1  # safe because of the Idempotency-Key (see above)
+                await asyncio.sleep(min(1.0 * retried, 3.0))
+                continue
+            break
 
-        if status == "201":
+        if status in ("201", "200"):  # 200 = the server replayed an earlier hold of this buyer (a retry after a lost answer)
             body = response.json()
             win = Win(wave, buyer, unit_id, body["id"], body["expires_at"], done - t0[0])
             out.wins.append(win)
@@ -312,6 +339,118 @@ async def lag_monitor(out: Scenario, stop: asyncio.Event) -> None:
         out.lag_ms.append(max(0.0, (time.perf_counter() - expected) * 1000))
 
 
+# ---------- killing the api container under load (--kill-at) ----------
+
+def docker_text(*command: str, timeout: float = 60) -> str:
+    done = subprocess.run(["docker", *command], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+    return done.stdout.strip()
+
+
+def container_state(container: str) -> dict:
+    running, restarting, started = docker_text(
+        "inspect", "-f", "{{.State.Running}} {{.State.Restarting}} {{.State.StartedAt}}", container
+    ).split(" ", 2)
+    return {"running": running == "true", "restarting": restarting == "true", "started_at": started}
+
+
+def inbox_numbers(db_url: str, stored_before=None) -> dict:
+    """A quick look at the database: how far has the inbox got?
+    With stored_before (a database timestamp) it also counts the events stored BEFORE that moment and still pending."""
+    with psycopg.connect(db_url, autocommit=True) as conn:
+        one = lambda sql: conn.execute(sql).fetchone()[0]  # noqa: E731
+        old_pending = None if stored_before is None else conn.execute(
+            "SELECT count(*) FROM webhook_events WHERE processed_at IS NULL AND received_at < %s", (stored_before,)
+        ).fetchone()[0]
+        return {"events_pending_stored_before_the_kill": old_pending, **{
+            "events_pending": one("SELECT count(*) FROM webhook_events WHERE processed_at IS NULL"),
+            "events_processed": one("SELECT count(*) FROM webhook_events WHERE processed_at IS NOT NULL"),
+            "payments_applied": one("SELECT count(*) FROM payments WHERE status = 'applied'"),
+            "payments_refund_required": one("SELECT count(*) FROM payments WHERE status = 'refund_required'"),
+            "open_db_sessions": one(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
+            ),
+        }}
+
+
+def perform_kill(args: argparse.Namespace, planned_at: float, t0: float) -> dict:
+    """SIGKILL the api container, get it back, and record what it looked like. Blocking: run it in a thread."""
+    container = args.container
+    record: dict = {"planned_at_s": planned_at}
+
+    # 1. Wait (up to 10 s) until at least one webhook is stored but not yet applied, so the kill lands
+    #    with work in the inbox. If the inbox never has any, kill anyway and say so.
+    deadline = time.perf_counter() + 10
+    while True:
+        state = inbox_numbers(args.db_url)
+        if state["events_pending"] > 0 or time.perf_counter() > deadline:
+            break
+        time.sleep(0.05)
+    record["state_at_kill"] = state
+
+    # 2. The kill itself: SIGKILL, no shutdown code runs, exactly like a crashed machine process.
+    before = container_state(container)
+    with psycopg.connect(args.db_url, autocommit=True) as conn:
+        kill_db_time = conn.execute("SELECT clock_timestamp()").fetchone()[0]  # the database's clock, like the app's
+    killed_at = time.perf_counter()
+    kill_clock = datetime.now(timezone.utc).isoformat()
+    docker_text("kill", container)  # `docker kill` sends SIGKILL by default
+    record["killed_at_s"] = round(killed_at - t0, 2)
+
+    # 3. Docker's restart policy may bring it back by itself. Give it 3 s, then start it ourselves
+    #    (`docker start` keeps the same container, so the load-test settings stay in place).
+    record["restarted_by"] = None
+    give_up = time.perf_counter() + 3
+    while time.perf_counter() < give_up:
+        now_state = container_state(container)
+        if now_state["running"] and not now_state["restarting"] and now_state["started_at"] != before["started_at"]:
+            record["restarted_by"] = "docker restart policy"
+            break
+        time.sleep(0.1)
+    if record["restarted_by"] is None:
+        docker_text("start", container)
+        record["restarted_by"] = "this script (docker start)"
+
+    # 4. Wait for the first healthy answer, and look at the inbox at that very moment: the startup drain
+    #    is meant to have applied everything before the app serves.
+    record["healthy_again"] = False
+    deadline = time.perf_counter() + 180
+    while time.perf_counter() < deadline:
+        try:
+            if httpx.get(f"{args.base_url}/health", timeout=1).status_code == 200:
+                record["healthy_again"] = True
+                break
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.1)
+    healthy_at = time.perf_counter()
+    record["state_at_first_healthy"] = inbox_numbers(args.db_url, stored_before=kill_db_time)
+    record["downtime_s"] = round(healthy_at - killed_at, 2)
+    record["healthy_at_s"] = round(healthy_at - t0, 2)
+
+    # 5. How many stored events did the startup drain apply? (read from the container's own log)
+    logs = docker_text("logs", "--since", kill_clock, container)
+    drained = re.findall(r"startup: inbox drained, (\d+) event", logs)
+    record["events_applied_by_startup_drain"] = int(drained[-1]) if drained else None
+    return record
+
+
+async def kill_task(args: argparse.Namespace, t0: list[float], out: Scenario) -> None:
+    """Kill the api container at each --kill-at second (counted from the release of wave 1)."""
+    while t0[0] == 0.0:
+        await asyncio.sleep(0.05)
+    for planned in args.kill_times:
+        await asyncio.sleep(max(0.0, t0[0] + planned - time.perf_counter()))
+        out.kill_in_progress = True
+        try:
+            record = await asyncio.to_thread(perform_kill, args, planned, t0[0])
+        finally:
+            out.kill_in_progress = False
+        out.kills.append(record)
+        print(f"  [kill at {record['killed_at_s']} s] back after {record['downtime_s']} s, "
+              f"pending at kill {record['state_at_kill']['events_pending']}, "
+              f"stored-before-kill still pending at first healthy: {record['state_at_first_healthy']['events_pending_stored_before_the_kill']}", flush=True)
+
+
 async def release_wave(client, args, wave: int, buyers: list[int], t0: list[float], out: Scenario) -> None:
     """Create every buyer first, then release them all at once."""
     start = asyncio.Event()
@@ -321,19 +460,20 @@ async def release_wave(client, args, wave: int, buyers: list[int], t0: list[floa
     ]
     await asyncio.sleep(0.5)  # let every task reach the starting line
     if wave == 1:
-        t0[0] = time.perf_counter()
+        t0[0] = out.started_at = time.perf_counter()
     start.set()  # GO
     await asyncio.gather(*tasks)
 
 
 async def run_scenario(args: argparse.Namespace) -> tuple[Scenario, dict]:
-    out = Scenario()
+    out = Scenario(webhook_tries=args.webhook_tries)
     stop_monitor = asyncio.Event()
     t0 = [0.0]
     timings: dict = {}
     limits = httpx.Limits(max_connections=None, max_keepalive_connections=None)  # no client-side queueing
     async with httpx.AsyncClient(limits=limits, timeout=httpx.Timeout(args.timeout)) as client:
         monitor = asyncio.create_task(lag_monitor(out, stop_monitor))
+        killer = asyncio.create_task(kill_task(args, t0, out)) if args.kill_times else None
 
         # Wave 1: everybody at 10:00 sharp.
         await release_wave(client, args, 1, list(range(args.buyers)), t0, out)
@@ -355,6 +495,12 @@ async def run_scenario(args: argparse.Namespace) -> tuple[Scenario, dict]:
         if out.payer_tasks:
             await asyncio.gather(*out.payer_tasks)
         timings["until_last_webhook_seconds"] = round(time.perf_counter() - t0[0], 2)
+        if killer is not None:
+            while out.kill_in_progress:  # never leave the container half-restarted
+                await asyncio.sleep(0.1)
+            if not killer.done():
+                killer.cancel()  # a kill planned after the run ended is not carried out
+                out.kills_not_carried_out = [k for k in args.kill_times if k not in {r["planned_at_s"] for r in out.kills}]
         stop_monitor.set()
         await monitor
     return out, timings
@@ -371,9 +517,41 @@ def wait_for_inbox(db_url: str, timeout: float) -> dict:
             time.sleep(0.5)
 
 
+def applied_work_fingerprint(db_url: str) -> dict:
+    """A fingerprint of everything that records money and sales. (Holds and units that merely EXPIRE are left
+    out on purpose: the sweeper may still tidy those up, and that is not re-applying a payment.)"""
+    queries = {
+        "payments": "SELECT count(*), md5(coalesce(string_agg(id::text || status || coalesce(outcome_reason, '') || gateway_payment_id, ',' ORDER BY id), '')) FROM payments",
+        "webhook_events": "SELECT count(*), md5(coalesce(string_agg(id::text || coalesce(processed_at::text, '-') || coalesce(processing_result, '-') || attempts::text, ',' ORDER BY id), '')) FROM webhook_events",
+        "payment_and_sale_history": "SELECT count(*), md5(coalesce(string_agg(id::text || type, ',' ORDER BY id), '')) FROM unit_events WHERE type IN ('payment_received', 'sale_confirmed', 'payment_refund_required')",
+        "sold_units": "SELECT count(*), md5(coalesce(string_agg(id::text || coalesce(current_hold_id::text, '') || coalesce(sold_to_buyer_id, ''), ',' ORDER BY id), '')) FROM units WHERE status = 'sold'",
+        "paid_holds": "SELECT count(*), md5(coalesce(string_agg(id::text, ',' ORDER BY id), '')) FROM holds WHERE status = 'paid'",
+    }
+    with psycopg.connect(db_url, autocommit=True) as conn:
+        return {name: list(conn.execute(sql).fetchone()) for name, sql in queries.items()}
+
+
+def quiet_period(db_url: str, seconds: float) -> dict:
+    """With no traffic at all, nothing that records money or sales may change: nothing is applied twice."""
+    before = applied_work_fingerprint(db_url)
+    time.sleep(seconds)
+    after = applied_work_fingerprint(db_url)
+    return {"seconds": seconds, "unchanged": before == after, "before": before, "after": after if before != after else "same"}
+
+
 # ---------- numbers ----------
 
+def failures_during_outages(out: Scenario) -> None:
+    """For each kill: how many hold requests and webhook sends failed while the api was down (plus 1 s)?"""
+    bad = {"connect_error", "transport_error", "timeout", "5xx", "other"}
+    for kill in out.kills:
+        start, end = kill["killed_at_s"], kill["healthy_at_s"] + 1.0
+        kill["hold_requests_failed_in_window"] = sum(1 for r in out.requests if r.status in bad and start <= r.since_start <= end)
+        kill["webhook_sends_failed_in_window"] = sum(1 for w in out.webhook_sends if w.status in bad and start <= w.since_start <= end)
+
+
 def summarize(out: Scenario, timings: dict, args: argparse.Namespace) -> dict:
+    failures_during_outages(out)
     duration = timings["holds_phase_seconds"]
     by_status: dict[str, list[float]] = {}
     for r in out.requests:
@@ -405,6 +583,9 @@ def summarize(out: Scenario, timings: dict, args: argparse.Namespace) -> dict:
         "webhook_status_counts": {status: len(values) for status, values in sorted(webhook_by_status.items())},
         "webhook_latency": latency_summary([s.seconds for s in out.webhook_sends if s.status == "200"]),
         "webhooks_gateway_gave_up_on": out.gateway_gave_up,
+        "webhook_max_tries": out.webhook_tries,
+        "kills": out.kills,
+        "kills_planned_but_not_carried_out": out.kills_not_carried_out,
         "generator_loop_lag_ms": {
             "p50": round(statistics.median(out.lag_ms), 1) if out.lag_ms else None,
             "p99": round(percentile(sorted(out.lag_ms), 99), 1),
@@ -467,6 +648,11 @@ def check_database(db_url: str, out: Scenario, args: argparse.Namespace) -> dict
             ),
             "held_units_more_than_total": max(0, db["units_held"] + db["units_sold"] - args.units),
         }
+        if args.retries:
+            # A retried request must never create a second hold for the same buyer and unit (idempotency under a crash).
+            violations["retried_requests_that_created_a_second_hold"] = one(
+                "SELECT count(*) FROM (SELECT buyer_id, unit_id FROM holds GROUP BY buyer_id, unit_id HAVING count(*) > 1) x"
+            )
         # Rule 2: nobody who paid loses the payment without a recorded outcome and a reason.
         violations["payments_without_outcome_or_reason"] = one(
             "SELECT count(*) FROM payments WHERE status NOT IN ('applied', 'refund_required') OR outcome_reason IS NULL"
@@ -499,6 +685,9 @@ def check_database(db_url: str, out: Scenario, args: argparse.Namespace) -> dict
     notes = []
     if errors:
         notes.append(f"{errors} buyer(s) ended with an error/timeout; the database may hold a hold the buyer never saw")
+    unseen = db["holds_in_db"] - len(out.wins)
+    if unseen > 0:
+        notes.append(f"{unseen} hold(s) exist that no buyer was told about (the answer was lost, e.g. in a kill); they simply expire")
     if out.gateway_gave_up:
         notes.append(f"{out.gateway_gave_up} notification(s) never got a 200 from intake; those payments are not expected in the database")
     extra = len(stored_payments - out.accepted_payment_ids)
@@ -511,7 +700,7 @@ def check_database(db_url: str, out: Scenario, args: argparse.Namespace) -> dict
     }
 
 
-def print_report(summary: dict, resources: dict, inbox: dict | None, check: dict) -> None:
+def print_report(summary: dict, resources: dict, inbox: dict | None, quiet: dict | None, check: dict) -> None:
     s = summary
     print(f"\n=== launch day: {s['buyers']} buyers, {s['units']} units, up to {s['max_tries']} tries each ===")
     print(f"timings (s): {s['timings_s']}")
@@ -531,6 +720,16 @@ def print_report(summary: dict, resources: dict, inbox: dict | None, check: dict
         print("payments by outcome:")
         for row in check["payments_by_outcome"]:
             print(f"   {row['count']:>5}  {row['status']:<16} {row['reason']}")
+    for i, kill in enumerate(s.get("kills", []), start=1):
+        at_kill, healthy = kill["state_at_kill"], kill["state_at_first_healthy"]
+        print(f"kill {i}: at {kill['killed_at_s']} s (planned {kill['planned_at_s']} s), back by {kill['restarted_by']}, healthy after {kill['downtime_s']} s")
+        print(f"        at kill:          pending {at_kill['events_pending']}, processed {at_kill['events_processed']}, applied {at_kill['payments_applied']}, refund_required {at_kill['payments_refund_required']}, db sessions {at_kill['open_db_sessions']}")
+        print(f"        first healthy:    pending {healthy['events_pending']} (of which stored before the kill: {healthy['events_pending_stored_before_the_kill']}), processed {healthy['events_processed']}, applied {healthy['payments_applied']}, refund_required {healthy['payments_refund_required']}")
+        print(f"        startup drain applied {kill['events_applied_by_startup_drain']} event(s); failed while down: {kill['hold_requests_failed_in_window']} hold requests, {kill['webhook_sends_failed_in_window']} webhook sends")
+    if s.get("kills_planned_but_not_carried_out"):
+        print(f"kills planned but not carried out (the run ended first): {s['kills_planned_but_not_carried_out']}")
+    if quiet is not None:
+        print(f"quiet period ({quiet['seconds']} s without traffic): payments, events, sales and paid holds " + ("unchanged" if quiet["unchanged"] else "CHANGED"))
     print(f"generator event-loop lag ms: {s['generator_loop_lag_ms']}  (large = the generator itself is slow)")
     print(f"resources (peaks): {resources}")
     print(f"database: {check['database']}")
@@ -550,12 +749,19 @@ def main() -> int:
     parser.add_argument("--tries", type=int, default=3, help="units a buyer tries before giving up")
     parser.add_argument("--wave2", type=int, default=1000, help="buyers who lost and try again once holds start expiring")
     parser.add_argument("--stampede-only", action="store_true", help="only the hold stampede: no payments, no second wave")
+    parser.add_argument("--kill-at", default="", help="comma-separated seconds after wave 1 starts at which the api container is SIGKILLed, e.g. 25,70,105")
+    parser.add_argument("--retries", type=int, default=0, help="times a buyer asks again after a failure it cannot interpret (refused or cut connection, timeout, 5xx), sending an Idempotency-Key so it is safe; 0 = never retry")
+    parser.add_argument("--webhook-tries", type=int, default=5, help="how many times the gateway tries to deliver one notification (grows its pauses)")
+    parser.add_argument("--quiet-seconds", type=float, default=5.0, help="seconds without traffic at the end to prove nothing is applied twice (0 = skip)")
     parser.add_argument("--timeout", type=float, default=60.0, help="seconds before a request counts as a timeout")
     parser.add_argument("--inbox-timeout", type=float, default=180.0, help="seconds to wait for the inbox to be applied")
     parser.add_argument("--seed", type=int, default=1, help="same seed = same choices of units and behaviours")
     parser.add_argument("--container", default="reservation-engine-api-1", help="api container for CPU/memory sampling ('' to skip)")
     parser.add_argument("--no-reset", action="store_true", help="do not reset the database first")
     args = parser.parse_args()
+    args.kill_times = sorted(float(x) for x in args.kill_at.split(",") if x.strip())
+    if args.kill_times and not args.container:
+        parser.error("--kill-at needs --container (the api container to kill)")
 
     limit = raise_open_file_limit(args.buyers + 1000)
     if limit < args.buyers + 100:
@@ -571,18 +777,27 @@ def main() -> int:
     sampler.start()
     out, timings = asyncio.run(run_scenario(args))
     inbox = None if args.stampede_only else wait_for_inbox(args.db_url, args.inbox_timeout)
+    quiet = None if args.stampede_only or args.quiet_seconds <= 0 else quiet_period(args.db_url, args.quiet_seconds)
     sampler.stop()
 
     summary = summarize(out, timings, args)
     resources = sampler.summary()
     check = check_database(args.db_url, out, args)
-    print_report(summary, resources, inbox, check)
+    if quiet is not None and not quiet["unchanged"]:
+        check["problems"].append("something that records money or sales changed during the quiet period (applied twice?)")
+    for i, k in enumerate(out.kills, start=1):
+        left = k["state_at_first_healthy"]["events_pending_stored_before_the_kill"]
+        if left:
+            check["notes"].append(f"kill {i}: {left} event(s) stored before the kill were still pending at the first healthy answer (applied by the worker afterwards)")
+    if any(not k["healthy_again"] for k in out.kills):
+        check["problems"].append("the api did not come back healthy after a kill")
+    print_report(summary, resources, inbox, quiet, check)
 
     RESULTS_DIR.mkdir(exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    kind = "stampede" if args.stampede_only else "full"
+    kind = "stampede" if args.stampede_only else ("full_with_kills" if args.kill_times else "full")
     path = RESULTS_DIR / f"launch_day_{kind}_{stamp}.json"
-    path.write_text(json.dumps({"summary": summary, "inbox": inbox, "resources": resources, "check": check}, indent=2, default=str))
+    path.write_text(json.dumps({"summary": summary, "inbox": inbox, "quiet_period": quiet, "resources": resources, "check": check}, indent=2, default=str))
     print(f"\nsaved: {path}")
     return 1 if check["problems"] else 0
 
